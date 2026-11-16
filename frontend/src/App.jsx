@@ -60,15 +60,18 @@ function packetResult(run) {
 const checkedOnly = (items) => items.filter((i) => i.on).map(({ on, ...rest }) => rest);
 
 // EHR sources, each with its site's favicon (frontend/public/ehr/): Oracle's for Cerner (now Oracle Health), ModMed's.
+// ModMed is usable once the backend has its MODMED_* settings (health.modmedReady).
 const EHRS = [
-  { id: "cerner", name: "Cerner", logo: "/ehr/cerner.png", ready: true, badge: "Beta" },
-  { id: "modmed", name: "ModMed", logo: "/ehr/modmed.png", ready: false, badge: "In Dev" },
+  { id: "cerner", name: "Cerner", logo: "/ehr/cerner.png", badge: "Beta", ready: () => true },
+  { id: "modmed", name: "ModMed", logo: "/ehr/modmed.png", badge: "In Dev", ready: (h) => !!h?.modmedReady },
 ];
 
 export default function App() {
   const [health, setHealth] = useState(null);
   const [ehrId, setEhrId] = useState("cerner");
   const ehr = EHRS.find((e) => e.id === ehrId);
+  const ehrReady = ehr.ready(health);
+  const ehrBase = ehrId === "cerner" ? health?.fhirBase : health?.modmedFhirBase;
   const [catalog, setCatalog] = useState({ documents: [], observations: [] });
   const [note, setNote] = useState(SAMPLES.TRC);
   const [useLlm, setUseLlm] = useState(true);
@@ -170,7 +173,7 @@ export default function App() {
       setPlan(null);
       setPatients(null);
       setPatientId("");
-      const [planRes, patientsRes] = await Promise.allSettled([askPlan(), api.patients(name.trim(), dob)]);
+      const [planRes, patientsRes] = await Promise.allSettled([askPlan(), api.patients(name.trim(), dob, ehrId)]);
       const problems = [];
       if (planRes.status === "fulfilled") {
         adoptPlan(planRes.value);
@@ -206,7 +209,7 @@ export default function App() {
   };
 
   const fetchAll = () =>
-    step("Requesting each LOINC code from Cerner…", async () => {
+    step(`Requesting each LOINC code from ${ehr.name}…`, async () => {
       const sent = {
         ...plan,
         documents: checkedOnly(plan.documents), observations: checkedOnly(plan.observations),
@@ -217,11 +220,12 @@ export default function App() {
       setRun(null);
       runAbort.current = new AbortController();
       await api.runStream(
-        { patient_id: patientId, plan: sent, apply_dates: applyDates, title_fallback: titleFallback, discover },
+        { ehr: ehrId, patient_id: patientId, plan: sent, apply_dates: applyDates, title_fallback: titleFallback, discover },
         (ev) => {
           if (ev.type === "start") {
             setRun({
               id: Date.now(),
+              ehr: ehrId,
               plan: sent,
               done: false,
               otherSelected: [],
@@ -259,7 +263,7 @@ export default function App() {
     setError("");
     setInfo("");
     try {
-      const job = await api.packetStart(run.plan, packetResult(run));
+      const job = await api.packetStart(run.plan, packetResult(run), run.ehr);
       setPacket({ runId: run.id, startedAt: Date.now(), ...job });
     } catch (e) {
       setError(`Packet failed to start: ${e.message}`);
@@ -277,12 +281,12 @@ export default function App() {
   const loadVisits = async () => {
     const w = run.result.window || {};
     try {
-      // Also ask for the visits the fetched notes point to, so they show even when Cerner's
+      // Also ask for the visits the fetched notes point to, so they show even when the EHR's
       // listing is all undated registrations.
       const known = new Set(run.result.rows.filter((x) => x.resource === "Encounter").flatMap((x) => x.docs.map((v) => v.id)));
       const linked = [...new Set(run.result.rows.flatMap((x) => x.docs).concat(extraDocs(run))
         .flatMap((d) => encounterIds(d)))].filter((id) => !known.has(id)).slice(0, 200);
-      const res = await api.encounters(run.result.patient.id, w.start, w.end, linked);
+      const res = await api.encounters(run.result.patient.id, w.start, w.end, linked, run.ehr);
       setRun((r) => ({ ...r, visits: res.encounters, visitsRequest: res.request, visitsTruncated: res.truncated }));
     } finally {
       trace.refresh();
@@ -291,7 +295,7 @@ export default function App() {
   const loadVisitDocs = async (encounterId) => {
     let res;
     try {
-      res = await api.encounterDocs(run.result.patient.id, encounterId);
+      res = await api.encounterDocs(run.result.patient.id, encounterId, run.ehr);
     } finally {
       trace.refresh();
     }
@@ -326,6 +330,21 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  // Another EHR means another member record: keep the request and plan, drop the member and results.
+  const switchEhr = (id) => {
+    if (id === ehrId) return;
+    runAbort.current?.abort();
+    api.setEhr(id);
+    setEhrId(id);
+    setPatients(null);
+    setPatientId("");
+    setRun(null);
+    setPacket(null);
+    setBusy("");
+    setError("");
+    setInfo("");
+  };
+
   const toggle = (kind, code) =>
     setPlan({ ...plan, [kind]: plan[kind].map((i) => (i.code === code ? { ...i, on: !i.on } : i)) });
 
@@ -339,7 +358,7 @@ export default function App() {
   const selected = plan
     ? [plan.documents, plan.observations, plan.reports || [], plan.encounters || []].reduce((n, list) => n + list.filter((i) => i.on).length, 0)
     : 0;
-  const demos = demoPatientsFor(health?.fhirBase);
+  const demos = ehrId === "cerner" ? demoPatientsFor(health?.fhirBase) : [];
   const demoHint = demos.find((p) => p.id === name || (p.name === name && p.dob === dob))?.hint;
   const runPacket = packet && run && packet.runId === run.id ? packet : null;
 
@@ -356,14 +375,9 @@ export default function App() {
         <div className="topbar-meta">
           {health && (
             <>
-              {(() => {
-                const base = ehrId === "cerner" ? health.fhirBase : health.modmedFhirBase;
-                return (
-                  <span className={`chip mono ${base ? "" : "warn"}`} title={`${ehr.name} FHIR base URL`}>
-                    {ehr.name} FHIR: {base || "not connected yet"}
-                  </span>
-                );
-              })()}
+              <span className={`chip mono ${ehrReady && ehrBase ? "" : "warn"}`} title={`${ehr.name} FHIR base URL`}>
+                {ehr.name} FHIR: {ehrReady && ehrBase ? ehrBase : "not connected yet"}
+              </span>
               <span className={`chip ${health.llm ? "ok" : "warn"}`}>
                 {health.llm
                   ? `Azure AI Foundry · ${useLlm ? (modelInfo ? modelName : health.llmDeployment) : "keyword rules"}`
@@ -384,23 +398,25 @@ export default function App() {
         <div className="ehr-tabs" role="tablist" aria-label="EHR">
           {EHRS.map((e) => (
             <button key={e.id} role="tab" aria-selected={e.id === ehrId}
-              className={`ehr-tab ${e.id === ehrId ? "active" : ""} ${e.ready ? "" : "pending"}`}
-              onClick={() => setEhrId(e.id)}>
+              className={`ehr-tab ${e.id === ehrId ? "active" : ""} ${e.ready(health) ? "" : "pending"}`}
+              onClick={() => switchEhr(e.id)}>
               <img src={e.logo} alt="" className="ehr-logo" />
               <span className="ehr-name">{e.name}</span>
-              {e.badge && <span className={`chip ${e.ready ? "ok" : "warn"} ehr-badge`}>{e.badge}</span>}
+              {e.badge && <span className={`chip ${e.ready(health) ? "ok" : "warn"} ehr-badge`}>{e.badge}</span>}
             </button>
           ))}
         </div>
 
-        {!ehr.ready ? (
+        {!ehrReady ? (
           <section className="card ehr-soon">
             <img src={ehr.logo} alt={ehr.name} className="ehr-logo big" />
             <div>
-              <h2>{ehr.name} ({ehr.badge})</h2>
-              <p className="hint">The {ehr.name} connector is being built. Retrieval works the same way: the service note is
-                translated into a LOINC plan, then the member's records are pulled from {ehr.name}. Use the Cerner tab for now.</p>
-              <button className="ghost" onClick={() => setEhrId("cerner")}>Go to Cerner</button>
+              <h2>{ehr.name} isn't connected</h2>
+              <p className="hint">Retrieval works the same way: the service note is translated into a LOINC plan, then the
+                member's records are pulled from {ehr.name}. To connect it, set <code>MODMED_FHIR_BASE</code>,{" "}
+                <code>MODMED_TOKEN_URL</code>, <code>MODMED_USERNAME</code> and <code>MODMED_PASSWORD</code> in <code>.env</code>{" "}
+                and restart the app.</p>
+              <button className="ghost" onClick={() => switchEhr("cerner")}>Go to Cerner</button>
             </div>
           </section>
         ) : (<>
@@ -629,7 +645,7 @@ export default function App() {
         </>)}
       </main>
 
-      <TraceDock trace={trace} open={traceOpen} onToggle={() => setTraceOpen((o) => !o)} fhirBase={health?.fhirBase} />
+      <TraceDock trace={trace} open={traceOpen} onToggle={() => setTraceOpen((o) => !o)} fhirBase={health?.fhirBase} modmedBase={health?.modmedFhirBase} />
     </div>
   );
 }
@@ -877,13 +893,13 @@ function DocTab({ row, packet }) {
         )}
       </div>
       {row.request && (
-        <div className="request" title="The FHIR search sent to Cerner for this code">
+        <div className="request" title="The FHIR search sent to the EHR for this code">
           <span className="request-verb">GET</span>
           <code>{row.request}</code>
         </div>
       )}
       {row.error && <div className="banner error small">{row.error}</div>}
-      {row.truncated && <div className="banner warn">Showing the first {row.count}; Cerner has more. Narrow the date window or raise FHIR_MAX_PAGES in .env.</div>}
+      {row.truncated && <div className="banner warn">Showing the first {row.count}; the EHR has more. Narrow the date window or raise FHIR_MAX_PAGES in .env.</div>}
       {!row.error && row.count === 0 && <div className="banner warn">Nothing found for this code. It is listed in missing-items.txt.</div>}
       {docs.length > 0 && (
         <div className="table-wrap">
@@ -966,7 +982,7 @@ function OtherTab({ r, done, packet, picked, onToggle }) {
         )}
       </div>
       {r.otherRequest && (
-        <div className="request" title="The FHIR search sent to Cerner for every record of this member">
+        <div className="request" title="The FHIR search sent to the EHR for every record of this member">
           <span className="request-verb">GET</span>
           <code>{r.otherRequest}</code>
         </div>
@@ -1162,11 +1178,11 @@ function EncounterView({ run, packet, picked, onToggle, onLoadVisits, onLoadVisi
             </button>
           ))}
         </div>
-        <span className="hint">Expand a visit to see its notes; “Get all notes for this visit” asks Cerner for every note written for it.</span>
+        <span className="hint">Expand a visit to see its notes; “Get all notes for this visit” asks the EHR for every note written for it.</span>
       </div>
       {run.visitsTruncated && (
         <div className="banner warn">
-          Cerner's visit list for this member is longer than the pages read (much of it undated registrations).
+          The EHR's visit list for this member is longer than the pages read (much of it undated registrations).
           Every visit your fetched notes belong to is included regardless.
         </div>
       )}
@@ -1203,7 +1219,7 @@ function EncounterView({ run, packet, picked, onToggle, onLoadVisits, onLoadVisi
                     </button>
                     {loaded && (
                       <span className={`hint ${loaded.truncated ? "warn-text" : ""}`}>
-                        {loaded.truncated ? `Showing the first ${loaded.ids.length} notes; this visit has more.` : `Cerner has ${loaded.ids.length} notes for this visit.`}
+                        {loaded.truncated ? `Showing the first ${loaded.ids.length} notes; this visit has more.` : `The EHR has ${loaded.ids.length} notes for this visit.`}
                       </span>
                     )}
                     <span className="mono muted small">Encounter {v.id}{v.status ? ` · ${v.status}` : ""}</span>
@@ -1284,7 +1300,7 @@ function ResultsTab({ r }) {
       {!r.observationError && r.observations.length === 0 && <div className="banner warn">No results found in this window.</div>}
       {r.observations.length > 0 && (
         <>
-          {r.observationsTruncated && <div className="banner warn">Showing the first {r.observations.length}; Cerner has more. Narrow the date window or raise FHIR_MAX_PAGES.</div>}
+          {r.observationsTruncated && <div className="banner warn">Showing the first {r.observations.length}; the EHR has more. Narrow the date window or raise FHIR_MAX_PAGES.</div>}
           <p className="hint">Newest first. The highlighted row is the latest: skip it if it was taken in the ED, during an inpatient stay or on a procedure day, and use the next one.</p>
           <div className="table-wrap">
             <table>

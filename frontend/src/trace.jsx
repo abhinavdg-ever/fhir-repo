@@ -5,7 +5,7 @@ const MAX_ENTRIES = 1000;
 
 /**
  * The API trace for the current request: the browser's calls to this app (from api.js)
- * plus the Cerner calls the backend made (polled from /api/calls while `active`).
+ * plus the EHR calls (Cerner, ModMed) the backend made (polled from /api/calls while `active`).
  */
 export function useTrace(active) {
   const [appCalls, setAppCalls] = useState(appLog.get());
@@ -26,7 +26,7 @@ export function useTrace(active) {
       cursor.current = last;
       const fresh = calls
         .filter((c) => Date.parse(c.at) >= clearedAt.current - 50)
-        .map((c) => ({ ...c, id: `fhir-${c.id}`, source: "cerner" }));
+        .map((c) => ({ ...c, id: `fhir-${c.id}`, source: c.ehr || "cerner" }));
       if (fresh.length) setFhirCalls((prev) => [...prev, ...fresh].slice(-MAX_ENTRIES));
     } catch {
       /* the trace is best-effort; never break the page over it */
@@ -78,16 +78,19 @@ function statusClass(e) {
   return "ok";
 }
 
-export function TraceDock({ trace, open, onToggle, fhirBase }) {
+const SOURCE_LABEL = { app: "App", cerner: "Cerner", modmed: "ModMed" };
+
+export function TraceDock({ trace, open, onToggle, fhirBase, modmedBase }) {
   const [filter, setFilter] = useState("all");
   const [errorsOnly, setErrorsOnly] = useState(false);
   const { entries, clear } = trace;
   const shown = entries.filter((e) =>
     (filter === "all" || e.source === filter) && (!errorsOnly || isError(e)));
   const cerner = entries.filter((e) => e.source === "cerner");
+  const modmed = entries.filter((e) => e.source === "modmed");
   const errors = entries.filter(isError).length;
-  const retries = cerner.filter((e) => e.attempt > 1).length;
-  const base = (fhirBase || "").replace(/\/$/, "");
+  const retries = [...cerner, ...modmed].filter((e) => e.attempt > 1).length;
+  const bases = { cerner: (fhirBase || "").replace(/\/$/, ""), modmed: (modmedBase || "").replace(/\/$/, "") };
 
   return (
     <aside className={`trace ${open ? "open" : ""}`} aria-label="API trace">
@@ -96,7 +99,7 @@ export function TraceDock({ trace, open, onToggle, fhirBase }) {
           <span className="trace-caret">{open ? "▾" : "▴"}</span>
           <b>API trace</b>
           <span className="trace-counts">
-            {entries.length} calls · {cerner.length} to Cerner
+            {entries.length} calls · {cerner.length} to Cerner{modmed.length > 0 && ` · ${modmed.length} to ModMed`}
             {retries > 0 && ` · ${retries} retries`}
             {errors > 0 && <span className="bad"> · {errors} errors</span>}
           </span>
@@ -105,7 +108,7 @@ export function TraceDock({ trace, open, onToggle, fhirBase }) {
           {open && (
             <>
               <div className="seg" role="group" aria-label="Filter calls">
-                {[["all", "All"], ["app", "App"], ["cerner", "Cerner"]].map(([id, label]) => (
+                {[["all", "All"], ["app", "App"], ["cerner", "Cerner"], ["modmed", "ModMed"]].map(([id, label]) => (
                   <button key={id} className={filter === id ? "active" : ""} onClick={() => setFilter(id)}>{label}</button>
                 ))}
               </div>
@@ -132,14 +135,14 @@ export function TraceDock({ trace, open, onToggle, fhirBase }) {
               {shown.map((e) => (
                 <li key={e.id} className="trace-row">
                   <span className="mono muted">{time(e.at)}</span>
-                  <span className={`src src-${e.source}`}>{e.source === "app" ? "App" : "Cerner"}</span>
+                  <span className={`src src-${e.source}`}>{SOURCE_LABEL[e.source] || e.source}</span>
                   <span className="mono method">{e.method}</span>
                   <span className={`mono status ${statusClass(e)}`}>{e.status ?? (e.note ? "→" : "ERR")}</span>
                   <span className="mono muted ms">{e.ms != null ? `${e.ms} ms` : ""}</span>
                   <span className="trace-url">
                     <code title={e.url}>
-                      {e.source === "cerner" && base && e.url.startsWith(base)
-                        ? <><span className="muted">{base}</span>{e.url.slice(base.length)}</>
+                      {bases[e.source] && e.url.startsWith(bases[e.source])
+                        ? <><span className="muted">{bases[e.source]}</span>{e.url.slice(bases[e.source].length)}</>
                         : e.url}
                     </code>
                     {e.attempt > 1 && <span className="chip warn">retry {e.attempt - 1}</span>}

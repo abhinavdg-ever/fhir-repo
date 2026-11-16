@@ -415,3 +415,69 @@ def test_encounter_endpoints(monkeypatch):
     assert [(v["id"], v["class"]) for v in visits] == [("E2", "IMP"), ("E1", "AMB")]  # newest first
     docs = client.get("/api/encounters/E2/documents", params={"patient": "7"}).json()["docs"]
     assert docs[0]["id"] == "9" and docs[0]["matchedBy"] == "encounter" and docs[0]["file"].endswith(".bin")
+
+
+def test_modmed_binary_only_on_its_own_host():
+    base = "https://stage.ema-api.com/ema-dev/firm/acme/ema/fhir/v2"
+    assert binary_allowed(base + "/Binary/abc", base, "modmed")
+    # Cerner hosts are fine for Cerner but must never receive a ModMed token.
+    assert not binary_allowed("https://fhir-ehr.cerner.com/r4/t/Binary/XR-1", base, "modmed")
+    assert not binary_allowed("https://example.com/Binary/1", base, "modmed")
+
+
+def test_modmed_needs_settings(monkeypatch):
+    monkeypatch.setattr(app_module, "MODMED_READY", False)
+    r = client.get("/api/patients", params={"name": "123", "ehr": "modmed"})
+    assert r.status_code == 400
+    assert "ModMed" in r.json()["detail"]
+    assert client.get("/api/patients", params={"name": "123", "ehr": "epic"}).status_code == 400
+
+
+def test_modmed_token_is_fetched_cached_and_renewed_on_401(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from worker import fhir_client
+
+    token_url = "https://stage.ema-api.com/ema-dev/firm/acme/ema/ws/oauth2/grant"
+    base = "https://stage.ema-api.com/ema-dev/firm/acme/ema/fhir/v2"
+    grants, seen_auth = [], []
+
+    def handler(request):
+        if str(request.url) == token_url:
+            body = request.content.decode()
+            grants.append("refresh_token" if "refresh_token" in body else "password")
+            assert request.headers.get("x-api-key") == "k"
+            return httpx.Response(200, json={"access_token": f"t{len(grants)}", "refresh_token": "r", "expires_in": 3600})
+        seen_auth.append(request.headers.get("Authorization"))
+        assert request.headers.get("x-api-key") == "k"
+        if len(seen_auth) == 2:  # the server revokes the first token early
+            return httpx.Response(401, json={"resourceType": "OperationOutcome"})
+        return httpx.Response(200, json={"resourceType": "Patient", "id": "7"})
+
+    transport = httpx.MockTransport(handler)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(fhir_client.httpx, "AsyncClient", lambda *a, **kw: real(*a, **{**kw, "transport": transport}))
+    monkeypatch.setenv("FHIR_MAX_RPS", "0")
+
+    auth = fhir_client.ModMedAuth(token_url, "user", "pw", api_key="k", body_format="form")
+
+    async def go():
+        c = fhir_client.FhirClient(base, auth=auth, ehr="modmed")
+        try:
+            await c.get_patient("7")
+            await c.get_patient("7")  # 401, renew, retry
+        finally:
+            await c.close()
+
+    asyncio.run(go())
+    assert grants == ["password", "refresh_token"]
+    assert seen_auth == ["Bearer t1", "Bearer t1", "Bearer t2"]
+
+
+def test_modmed_date_param_on_document_searches():
+    from worker.fhir_client import FhirClient
+    c = FhirClient("https://x.example/fhir", doc_date_param="date")
+    assert c._doc_window("2026-01-01", "2027-01-01") == [("date", "ge2026-01-01"), ("date", "lt2027-01-01")]
+    assert FhirClient("https://x.example/fhir")._doc_window(None, None) == []

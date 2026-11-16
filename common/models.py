@@ -72,6 +72,7 @@ class PlanRequest(BaseModel):
 
 class RunRequest(BaseModel):
     patient_id: str
+    ehr: str = "cerner"            # cerner | modmed
     plan: Plan
     apply_dates: bool = True       # off = no period/date params (handy on the sandbox)
     title_fallback: bool = False   # also match unmapped notes to plan codes by title (close matches count)
@@ -80,4 +81,5 @@ class RunRequest(BaseModel):
 
 class PacketRequest(BaseModel):
     plan: Plan
+    ehr: str = "cerner"
     result: dict  # the /api/run response

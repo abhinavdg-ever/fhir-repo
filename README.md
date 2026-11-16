@@ -1,7 +1,7 @@
 # FHIR Record Retrieval
 
 Paste a payer chart-chase **service note** and a **member**. The app reads the note with an AI model
-(Azure AI Foundry), finds the member in Cerner, pulls the matching records by LOINC code and builds a zip packet.
+(Azure AI Foundry), finds the member in the EHR (Cerner, or ModMed EMA once connected), pulls the matching records by LOINC code and builds a zip packet.
 
 - **Backend:** Python (FastAPI), port **8000**
 - **Frontend:** React. A built copy is served by the backend, so for normal use you only run the backend.
@@ -24,6 +24,8 @@ AOAI_MODELS=gpt-4o,gpt-4.1-mini,Llama-4-Maverick-17B-128E-Instruct-FP8,mistral-s
 ```
 
 The first model in `AOAI_MODELS` is the default. Every other setting has a working default. Restart the backend after editing `.env`.
+
+To use the **ModMed** tab, also fill in the `MODMED_*` lines (FHIR base, token URL, username, password); see [docs/DETAILS.md](docs/DETAILS.md#modmed-ema).
 
 ## 3. Run on macOS / Linux
 

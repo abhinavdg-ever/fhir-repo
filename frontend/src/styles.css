@@ -579,6 +579,7 @@ pre.json {
 .src { font-size: 0.68rem; font-weight: 600; padding: 0.05rem 0.45rem; border-radius: 999px; text-align: center; }
 .src-app { background: var(--brand-50); color: var(--primary); border: 1px solid var(--brand-300); }
 .src-cerner { background: var(--warn-bg); color: var(--warn-fg); }
+.src-modmed { background: var(--ok-bg); color: var(--ok-fg); }
 .trace-url { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.3rem 0.5rem; min-width: 0; }
 .trace-url code { font-family: var(--font-mono); overflow-wrap: anywhere; }
 .trace-req { width: 100%; font-size: 0.7rem; overflow-wrap: anywhere; }

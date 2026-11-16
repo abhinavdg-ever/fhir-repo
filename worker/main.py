@@ -1,4 +1,4 @@
-"""Worker: run a plan against Cerner and build the zip packet in memory.
+"""Worker: run a plan against the EHR (Cerner or ModMed) and build the zip packet in memory.
 
 run_job_events() one DocumentReference search per LOINC code (+ optional title
                  sweep) and one Observation search, yielding progress as it goes
@@ -102,8 +102,10 @@ def group_key(doc: dict) -> tuple[str, str, str | None]:
     return f"title:{_norm(doc.get('title')) or 'untitled'}", doc.get("title") or "Untitled", None
 
 
-def binary_allowed(url: str, fhir_base: str) -> bool:
-    """Only fetch Cerner Binary URLs, so the download endpoints are not an open proxy."""
+def binary_allowed(url: str, fhir_base: str, ehr: str = "cerner") -> bool:
+    """Only fetch Binary URLs on the chosen EHR's own server, so the download endpoints are
+    not an open proxy and a ModMed token never goes to another host. Cerner also serves
+    Binary from its other *.cerner.com / *.oraclecloud.com hosts."""
     try:
         u = urlparse(url)
     except ValueError:
@@ -113,7 +115,7 @@ def binary_allowed(url: str, fhir_base: str) -> bool:
         return False
     if host == (urlparse(fhir_base).hostname or "").lower():  # the configured tenant (or local mock)
         return u.scheme in ("https", "http")
-    return u.scheme == "https" and (host.endswith(".cerner.com") or host.endswith(".oraclecloud.com"))
+    return ehr == "cerner" and u.scheme == "https" and (host.endswith(".cerner.com") or host.endswith(".oraclecloud.com"))
 
 
 # ---------- the job ----------
@@ -468,14 +470,15 @@ async def build_packet(c: FhirClient, plan: Plan, result: dict, on_status=None) 
     report = on_status or (lambda name, status, error=None: None)
 
     async def fetch(name: str, d: dict):
-        if not binary_allowed(d["binaryUrl"], c.base):
+        url = c.url(d["binaryUrl"])  # ModMed can give relative links (Binary/abc)
+        if not binary_allowed(url, c.base, c.ehr):
             errors.append(f"{name}: URL not allowed")
             report(name, "failed", "URL not allowed")
             return None
         async with sem:
             report(name, "downloading")
             try:
-                data, _ = await c.download_binary(d["binaryUrl"], d.get("contentType"))
+                data, _ = await c.download_binary(url, d.get("contentType"))
             except Exception as e:  # keep going; list it in download-errors.txt
                 message = str(e)[:300]
                 errors.append(f"{name}: {message}")

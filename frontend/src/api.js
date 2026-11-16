@@ -57,10 +57,15 @@ async function call(path, options = {}) {
   return body;
 }
 
+// The EHR every FHIR-backed call goes to ("cerner" | "modmed"). The UI resets results when it changes.
+let currentEhr = "cerner";
+
 export const api = {
+  setEhr: (ehr) => { currentEhr = ehr; },
+
   // Background packet download: start, poll per-file status, then fetch the zip.
-  packetStart: (plan, result) =>
-    call("/api/packet/jobs", { method: "POST", body: JSON.stringify({ plan, result }) }),
+  packetStart: (plan, result, ehr = currentEhr) =>
+    call("/api/packet/jobs", { method: "POST", body: JSON.stringify({ plan, result, ehr }) }),
   packetStatus: async (job) => {
     // Polled every second, so not logged in the trace.
     const res = await fetch(`/api/packet/jobs/${job}`);
@@ -77,7 +82,7 @@ export const api = {
     a.remove();
   },
 
-  // Cerner calls logged by the backend after id `after`. Not itself logged.
+  // EHR calls logged by the backend after id `after`. Not itself logged.
   fhirCalls: async (after) => {
     const res = await fetch(`/api/calls?after=${after}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -89,19 +94,19 @@ export const api = {
   prompt: (service_note, model) =>
     call("/api/prompt", { method: "POST", body: JSON.stringify({ service_note, use_llm: true, model }) }),
   models: () => call("/api/models"),
-  encounters: (patient, start, end, ids = []) => {
-    const q = new URLSearchParams({ patient });
+  encounters: (patient, start, end, ids = [], ehr = currentEhr) => {
+    const q = new URLSearchParams({ patient, ehr });
     if (start) q.set("start", start);
     if (end) q.set("end", end);
     if (ids.length) q.set("ids", ids.join(","));
     return call(`/api/encounters?${q}`);
   },
-  encounterDocs: (patient, encounterId) =>
-    call(`/api/encounters/${encodeURIComponent(encounterId)}/documents?${new URLSearchParams({ patient })}`),
+  encounterDocs: (patient, encounterId, ehr = currentEhr) =>
+    call(`/api/encounters/${encodeURIComponent(encounterId)}/documents?${new URLSearchParams({ patient, ehr })}`),
   plan: (service_note, use_llm, model) =>
     call("/api/plan", { method: "POST", body: JSON.stringify({ service_note, use_llm, model }) }),
-  patients: (name, birthdate) => {
-    const q = new URLSearchParams({ name });
+  patients: (name, birthdate, ehr = currentEhr) => {
+    const q = new URLSearchParams({ name, ehr });
     if (birthdate) q.set("birthdate", birthdate);
     return call(`/api/patients?${q}`);
   },
@@ -137,18 +142,18 @@ export const api = {
     }
   },
 
-  binaryUrl: (doc) => {
-    const q = new URLSearchParams({ url: doc.binaryUrl, name: doc.file || doc.id });
+  binaryUrl: (doc, ehr = currentEhr) => {
+    const q = new URLSearchParams({ url: doc.binaryUrl, name: doc.file || doc.id, ehr });
     if (doc.contentType) q.set("type", doc.contentType);
     return `/api/binary?${q}`;
   },
 
   // POST the plan + run result, save the streamed zip, return the failed-download count.
-  packet: async (plan, result) => {
+  packet: async (plan, result, ehr = currentEhr) => {
     const res = await tracked("/api/packet", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan, result }),
+      body: JSON.stringify({ plan, result, ehr }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));

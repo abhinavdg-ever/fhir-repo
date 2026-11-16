@@ -7,13 +7,13 @@ Paste a payer chart-chase **service note** and a **member**. The app:
 Enter the service note and the member (name + date of birth, or Patient ID) together at the top, then:
 
 1. **Plans** — a model on Azure AI Foundry (pick it in the Request card: GPT-4o, GPT-4.1 mini, Llama 4 Maverick, Mistral Small, Claude Haiku 4.5) turns the note into document LOINC codes, result LOINC codes and a date window. Every code is checked against the allow-list in `agent/doc_types.py`; anything else is dropped. Untick "Use Azure OpenAI" to use keyword rules instead (no silent fallback). The note is redacted with [phileas-redact](https://github.com/philterd/phileas-python) on this machine before it is sent (`agent/redact.py`): names, DOB and other dates, member IDs / MRNs, phone, email, address, ZIP, SSN become `[REDACTED-<type>]`; years and LOINC codes are kept. If redaction fails, nothing is sent.
-2. **Finds the patient** in Cerner (`Patient?name=` or a Patient ID).
+2. **Finds the patient** in the EHR picked on the tabs — Cerner or ModMed EMA (`Patient?name=` or a Patient ID).
 3. **Requests each LOINC code** — one `DocumentReference?patient=…&type=http://loinc.org|{code}&period=ge…&period=lt…` per code, plus one `Observation` search for BP / HbA1c / GMI.
 4. **Packages** — streams each note from its `Binary` URL and builds a zip (notes + biographical sheet + missing-items sheet) **in memory**. Nothing is written to disk.
 
 ```
 frontend (React/Vite) ──/api──▶ agent/app.py (FastAPI) ──▶ agent/planner.py ──▶ Azure OpenAI
-                                                       └─▶ worker/main.py ──▶ worker/fhir_client.py ──▶ Cerner FHIR R4
+                                                       └─▶ worker/main.py ──▶ worker/fhir_client.py ──▶ Cerner / ModMed FHIR R4
 ```
 
 ## Layout
@@ -26,7 +26,7 @@ agent/
   planner.py       service note -> plan (Azure OpenAI or keyword rules), validation, date window
   doc_types.py     allow-list of LOINC document/result codes, title keywords, keyword rules
 worker/
-  fhir_client.py   async Cerner client (paging, Binary download) + resource flatteners
+  fhir_client.py   async FHIR client (paging, Binary download, ModMed token) + resource flatteners
   main.py          handle_job (per-LOINC searches) and build_packet (in-memory zip)
 dev/
   mock_fhir.py     offline Cerner-shaped mock server
@@ -179,6 +179,28 @@ Restart uvicorn after editing `.env`. The header chip shows the active deploymen
 | `FHIR_MAX_RETRIES` | `4` | retries on 429 / 502 / 503 / 504 and timeouts (honours `Retry-After`, else 1s, 2s, 4s, 8s) |
 | `FHIR_TIMEOUT` | `60` | seconds per request |
 | `FHIR_MAX_PAGES` | `10` | pages per search (100 notes each); a code that hits it shows as `1000+` |
+
+## ModMed EMA
+
+The **ModMed** tab works once these are set in `.env` (restart after editing). Until then it shows what is missing.
+
+| Variable | Value |
+| --- | --- |
+| `MODMED_FHIR_BASE` | `https://stage.ema-api.com/ema-dev/firm/<firm-prefix>/ema/fhir/v2` |
+| `MODMED_TOKEN_URL` | `https://stage.ema-api.com/ema-dev/firm/<firm-prefix>/ema/ws/oauth2/grant` |
+| `MODMED_USERNAME` / `MODMED_PASSWORD` | your FHIR API user |
+| `MODMED_API_KEY` | the `x-api-key` from the ModMed developer portal, if your account has one |
+| `MODMED_TOKEN_BODY` | `auto` (form-encoded, then JSON), `form` or `json` |
+| `MODMED_DOC_DATE_PARAM` | `period` (default) or `date`: the date filter name on DocumentReference |
+
+How it works: the backend posts `grant_type=password` + username + password to the token URL (with `x-api-key` if set), caches the `access_token` until a minute before `expires_in`, renews it with the `refresh_token`, and on a 401 gets a new token and retries once. Every FHIR call sends `Authorization: Bearer …` (+ `x-api-key`) and goes through the same rate limiter and retries as Cerner. Relative document links (`Binary/abc`) are resolved against the ModMed base, and links to any other host are refused, so the token never leaves ModMed. Token calls show in the API trace without their body.
+
+ModMed note types may not carry LOINC codes: if a LOINC search comes back empty, tick **Match By Doc Name**. If the date filter errors, set `MODMED_DOC_DATE_PARAM=date` or untick **Apply Date Window**. Check the token from a terminal:
+
+```bash
+curl -s -X POST "$MODMED_TOKEN_URL" -H "x-api-key: $MODMED_API_KEY" \
+  -d grant_type=password -d username="$MODMED_USERNAME" -d password="$MODMED_PASSWORD"
+```
 
 Results stream into the UI as each LOINC call finishes (`POST /api/run/stream`) and are organised into tabs: Overview, one tab per document type (10 per page, with the exact DocumentReference request shown), Results (observations) and Packet.
 
