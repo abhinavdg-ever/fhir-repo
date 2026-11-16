@@ -11,8 +11,9 @@
   POST /api/run/stream the same, as NDJSON progress events (one line per LOINC call)
   GET  /api/calls      the FHIR requests sent to the EHRs (for the UI's API calls window)
 
-Every route that talks to an EHR takes `ehr` (cerner | modmed; default cerner).
-ModMed is available once MODMED_FHIR_BASE, MODMED_TOKEN_URL and MODMED_USERNAME are set.
+Every route that talks to an EHR, and /api/plan and /api/prompt (whose prompt
+carries the EHR's guidance), take `ehr` (cerner | modmed; default cerner). Each EHR
+lives in its own module under ehrs/.
   GET  /api/encounters                 a member's visits and stays (encounter view)
   GET  /api/encounters/{id}/documents  every note written for one visit
   GET  /api/binary     stream one note's file from its Binary URL
@@ -53,60 +54,38 @@ from agent.redact import enabled as redact_enabled  # noqa: E402
 from agent.llm import COSTLIEST, get_model, models as llm_models, reset_usage, usage_summary  # noqa: E402
 from agent.planner import LlmError, build_messages, llm_configured, llm_settings, make_plan  # noqa: E402
 from common.models import PacketRequest, Plan, PlanRequest, RunRequest  # noqa: E402
-from worker.fhir_client import (CALL_LOG, FhirClient, FhirError, ModMedAuth, doc_summary,  # noqa: E402
+from ehrs import EHRS, get_ehr  # noqa: E402
+from worker.fhir_client import (CALL_LOG, FhirClient, FhirError, doc_summary,  # noqa: E402
                                 encounter_summary, patient_summary)
-from worker.main import CONCURRENCY, DOWNLOAD_CONCURRENCY, binary_allowed, file_name, build_packet, handle_job, run_job_events, safe  # noqa: E402
+from worker.main import CONCURRENCY, DOWNLOAD_CONCURRENCY, file_name, build_packet, handle_job, run_job_events, safe  # noqa: E402
 from worker.packets import JOBS, start_packet_job  # noqa: E402
-
-def _env(name: str, default: str = "") -> str:
-    """An .env value with any trailing ` # comment` removed."""
-    return (os.getenv(name) or default).split(" #")[0].strip()
-
-
-FHIR_BASE = _env("FHIR_BASE", "https://fhir-open.cerner.com/r4/ec2458f2-1e24-41c8-b71b-0e701af7583d")
-FHIR_TOKEN = _env("FHIR_BEARER_TOKEN") or None
-MODMED_FHIR_BASE = _env("MODMED_FHIR_BASE") or None
-MODMED_TOKEN_URL = _env("MODMED_TOKEN_URL") or None
-MODMED_READY = bool(MODMED_FHIR_BASE and MODMED_TOKEN_URL and _env("MODMED_USERNAME"))
-# One token for the whole process: cached and refreshed across requests.
-MODMED_AUTH = ModMedAuth(
-    token_url=MODMED_TOKEN_URL or "",
-    username=_env("MODMED_USERNAME"),
-    password=os.getenv("MODMED_PASSWORD", ""),  # as typed: a password may contain " #"
-    api_key=_env("MODMED_API_KEY") or None,
-    body_format=_env("MODMED_TOKEN_BODY", "auto") or "auto",
-) if MODMED_READY else None
-EHRS = ("cerner", "modmed")
 
 app = FastAPI(title="FHIR Record Retrieval")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                    allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Download-Errors"])
 
 
-def ehr_base(ehr: str) -> str:
-    if ehr == "cerner":
-        return FHIR_BASE
-    if ehr == "modmed":
-        if not MODMED_READY:
-            raise HTTPException(400, "ModMed isn't connected: set MODMED_FHIR_BASE, MODMED_TOKEN_URL, "
-                                     "MODMED_USERNAME and MODMED_PASSWORD in .env and restart")
-        return MODMED_FHIR_BASE
-    raise HTTPException(400, f"Unknown EHR '{ehr}' (use one of: {', '.join(EHRS)})")
+def check_ehr(ehr: str, connected: bool = False) -> None:
+    """400 for an unknown EHR, or (connected=True) one whose .env settings are missing."""
+    try:
+        e = get_ehr(ehr)
+    except KeyError as err:
+        raise HTTPException(400, err.args[0])
+    if connected and not e.ready:
+        raise HTTPException(400, f"{e.label} isn't connected: set {', '.join(e.missing_settings())} in .env and restart")
 
 
 def client(ehr: str = "cerner") -> FhirClient:
-    base = ehr_base(ehr)
-    if ehr == "modmed":
-        return FhirClient(base, auth=MODMED_AUTH, ehr="modmed",
-                          doc_date_param=_env("MODMED_DOC_DATE_PARAM", "period") or "period")
-    return FhirClient(base, FHIR_TOKEN)
+    """A FHIR client for the chosen EHR; 400 if it's unknown or not connected in .env."""
+    check_ehr(ehr, connected=True)
+    return get_ehr(ehr).client()
 
 
 @app.get("/api/health")
 def health():
     on = llm_configured()
     s = llm_settings()
-    return {"fhirBase": FHIR_BASE, "modmedFhirBase": MODMED_FHIR_BASE, "modmedReady": MODMED_READY,
+    return {"ehrs": [e.info() for e in EHRS.values()],
             "llm": on, "llmDeployment": s["deployment"] if on else None,
             "llmTemperature": s["temperature"] if on else None,
             "fhirMaxRps": float(os.getenv("FHIR_MAX_RPS", "3") or 0), "fhirConcurrency": CONCURRENCY,
@@ -129,24 +108,26 @@ def calls(after: int = 0):
 async def plan(req: PlanRequest):
     if not req.service_note.strip():
         raise HTTPException(400, "Service note is empty")
+    check_ehr(req.ehr)
     try:
         # The model call is blocking; keep it off the event loop.
-        return await asyncio.to_thread(make_plan, req.service_note, req.use_llm, req.model)
+        return await asyncio.to_thread(make_plan, req.service_note, req.use_llm, req.model, req.ehr)
     except LlmError as e:
         raise HTTPException(502, str(e))
 
 
 @app.post("/api/prompt")
 def prompt(req: PlanRequest):
+    check_ehr(req.ehr)
     s = llm_settings(req.model)
     try:
         m = get_model(s["deployment"])
-        messages = build_messages(req.service_note)
+        messages = build_messages(req.service_note, ehr=req.ehr)
     except LlmError as e:
         raise HTTPException(502, str(e))
     return {"deployment": m.deployment, "api": m.api, "apiVersion": s["apiVersion"], "temperature": s["temperature"],
             "responseFormat": "json_object" if m.json_mode else "text (JSON asked in the prompt)",
-            "redacted": redact_enabled(), "messages": messages}
+            "redacted": redact_enabled(), "ehr": req.ehr, "messages": messages}
 
 
 @app.get("/api/models")
@@ -206,10 +187,9 @@ async def run(req: RunRequest):
 
 @app.post("/api/run/stream")
 async def run_stream(req: RunRequest):
-    ehr_base(req.ehr)  # a bad or unconnected EHR is a 400 before streaming starts
+    c = client(req.ehr)  # a bad or unconnected EHR is a 400 before streaming starts
 
     async def events():
-        c = client(req.ehr)
         try:
             async for event in run_job_events(c, req):
                 yield json.dumps(event) + "\n"
@@ -270,7 +250,7 @@ async def encounter_documents(encounter_id: str, patient: str, ehr: str = "cerne
 async def binary(url: str, type: str | None = None, name: str | None = None, ehr: str = "cerner"):
     c = client(ehr)
     url = c.url(url)  # ModMed can give relative links (Binary/abc)
-    if not binary_allowed(url, c.base, ehr):
+    if not c.binary_allowed(url):
         await c.close()
         raise HTTPException(400, "URL is not a Binary on the selected EHR's FHIR server")
     try:
@@ -299,7 +279,7 @@ async def packet(req: PacketRequest):
 
 @app.post("/api/packet/jobs")
 async def packet_job_start(req: PacketRequest):
-    ehr_base(req.ehr)
+    check_ehr(req.ehr, connected=True)
     return start_packet_job(lambda: client(req.ehr), req.plan, req.result).snapshot()
 
 

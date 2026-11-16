@@ -6,7 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from agent import app as app_module  # noqa: E402
-from worker.main import binary_allowed  # noqa: E402
+from ehrs.cerner import CernerClient  # noqa: E402
+from ehrs.modmed import ModMedAuth, ModMedClient  # noqa: E402
 
 client = TestClient(app_module.app)
 
@@ -16,10 +17,10 @@ def test_binary_rejects_foreign_host():
 
 
 def test_binary_allow_list():
-    def ok(url):
-        return binary_allowed(url, app_module.FHIR_BASE)
+    base = "https://fhir-open.cerner.com/r4/t"
+    ok = CernerClient(base).binary_allowed
 
-    assert ok(app_module.FHIR_BASE + "/Binary/XR-1")
+    assert ok(base + "/Binary/XR-1")
     assert ok("https://fhir-ehr.cerner.com/r4/t/Binary/XR-1")
     assert not ok("http://fhir-ehr.cerner.com/r4/t/Binary/XR-1")
     assert not ok("https://fhir-ehr.cerner.com/r4/t/Patient/1")
@@ -234,7 +235,7 @@ def test_packet_job_reports_per_file_status_and_serves_zip(monkeypatch):
         return b"%PDF-1.4 fake", "application/pdf"
 
     monkeypatch.setattr(fhir_client.FhirClient, "download_binary", fake_download)
-    base = app_module.FHIR_BASE
+    base = app_module.get_ehr("cerner").base
     result = {
         "patient": {"id": "1", "name": "Doe, Jane", "birthDate": "1958-04-02"},
         "window": {"start": None, "end": None},
@@ -419,17 +420,20 @@ def test_encounter_endpoints(monkeypatch):
 
 def test_modmed_binary_only_on_its_own_host():
     base = "https://stage.ema-api.com/ema-dev/firm/acme/ema/fhir/v2"
-    assert binary_allowed(base + "/Binary/abc", base, "modmed")
+    ok = ModMedClient(base, ModMedAuth("u", "u", "p")).binary_allowed
+    assert ok(base + "/Binary/abc")
     # Cerner hosts are fine for Cerner but must never receive a ModMed token.
-    assert not binary_allowed("https://fhir-ehr.cerner.com/r4/t/Binary/XR-1", base, "modmed")
-    assert not binary_allowed("https://example.com/Binary/1", base, "modmed")
+    assert not ok("https://fhir-ehr.cerner.com/r4/t/Binary/XR-1")
+    assert not ok("https://example.com/Binary/1")
 
 
 def test_modmed_needs_settings(monkeypatch):
-    monkeypatch.setattr(app_module, "MODMED_READY", False)
+    monkeypatch.delenv("MODMED_FHIR_BASE", raising=False)
     r = client.get("/api/patients", params={"name": "123", "ehr": "modmed"})
     assert r.status_code == 400
-    assert "ModMed" in r.json()["detail"]
+    assert "ModMed" in r.json()["detail"] and "MODMED_FHIR_BASE" in r.json()["detail"]
+    modmed = next(e for e in client.get("/api/health").json()["ehrs"] if e["id"] == "modmed")
+    assert modmed["ready"] is False
     assert client.get("/api/patients", params={"name": "123", "ehr": "epic"}).status_code == 400
 
 
@@ -461,10 +465,10 @@ def test_modmed_token_is_fetched_cached_and_renewed_on_401(monkeypatch):
     monkeypatch.setattr(fhir_client.httpx, "AsyncClient", lambda *a, **kw: real(*a, **{**kw, "transport": transport}))
     monkeypatch.setenv("FHIR_MAX_RPS", "0")
 
-    auth = fhir_client.ModMedAuth(token_url, "user", "pw", api_key="k", body_format="form")
+    auth = ModMedAuth(token_url, "user", "pw", api_key="k", body_format="form")
 
     async def go():
-        c = fhir_client.FhirClient(base, auth=auth, ehr="modmed")
+        c = ModMedClient(base, auth)
         try:
             await c.get_patient("7")
             await c.get_patient("7")  # 401, renew, retry
@@ -478,6 +482,15 @@ def test_modmed_token_is_fetched_cached_and_renewed_on_401(monkeypatch):
 
 def test_modmed_date_param_on_document_searches():
     from worker.fhir_client import FhirClient
-    c = FhirClient("https://x.example/fhir", doc_date_param="date")
+    c = ModMedClient("https://x.example/fhir", ModMedAuth("u", "u", "p"), doc_date_param="date")
     assert c._doc_window("2026-01-01", "2027-01-01") == [("date", "ge2026-01-01"), ("date", "lt2027-01-01")]
     assert FhirClient("https://x.example/fhir")._doc_window(None, None) == []
+
+
+def test_prompt_carries_the_ehr_guidance():
+    from agent.planner import system_prompt
+    cerner, modmed = system_prompt("cerner"), system_prompt("modmed")
+    assert "Cerner" in cerner and "ModMed" not in cerner
+    assert "ModMed EMA" in modmed and '"title_match"' in modmed
+    assert "Allowed purposes" in modmed and '"measure_codes"' in modmed  # shared rules stay
+    assert client.post("/api/prompt", json={"service_note": "x", "ehr": "epic"}).status_code == 400

@@ -91,8 +91,8 @@ export const api = {
 
   health: () => call("/api/health"),
   catalog: () => call("/api/catalog"),
-  prompt: (service_note, model) =>
-    call("/api/prompt", { method: "POST", body: JSON.stringify({ service_note, use_llm: true, model }) }),
+  prompt: (service_note, model, ehr = currentEhr) =>
+    call("/api/prompt", { method: "POST", body: JSON.stringify({ service_note, use_llm: true, model, ehr }) }),
   models: () => call("/api/models"),
   encounters: (patient, start, end, ids = [], ehr = currentEhr) => {
     const q = new URLSearchParams({ patient, ehr });
@@ -103,8 +103,8 @@ export const api = {
   },
   encounterDocs: (patient, encounterId, ehr = currentEhr) =>
     call(`/api/encounters/${encodeURIComponent(encounterId)}/documents?${new URLSearchParams({ patient, ehr })}`),
-  plan: (service_note, use_llm, model) =>
-    call("/api/plan", { method: "POST", body: JSON.stringify({ service_note, use_llm, model }) }),
+  plan: (service_note, use_llm, model, ehr = currentEhr) =>
+    call("/api/plan", { method: "POST", body: JSON.stringify({ service_note, use_llm, model, ehr }) }),
   patients: (name, birthdate, ehr = currentEhr) => {
     const q = new URLSearchParams({ name, ehr });
     if (birthdate) q.set("birthdate", birthdate);

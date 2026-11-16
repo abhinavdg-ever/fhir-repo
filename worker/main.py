@@ -15,7 +15,6 @@ import os
 import re
 import zipfile
 from datetime import datetime
-from urllib.parse import urlparse
 
 from collections import Counter
 
@@ -100,22 +99,6 @@ def group_key(doc: dict) -> tuple[str, str, str | None]:
         local = doc["localCodes"][0].split(" ", 1)[0]  # "code display" -> code
         return f"local:{local}", doc.get("title") or local, None
     return f"title:{_norm(doc.get('title')) or 'untitled'}", doc.get("title") or "Untitled", None
-
-
-def binary_allowed(url: str, fhir_base: str, ehr: str = "cerner") -> bool:
-    """Only fetch Binary URLs on the chosen EHR's own server, so the download endpoints are
-    not an open proxy and a ModMed token never goes to another host. Cerner also serves
-    Binary from its other *.cerner.com / *.oraclecloud.com hosts."""
-    try:
-        u = urlparse(url)
-    except ValueError:
-        return False
-    host = (u.hostname or "").lower()
-    if "/Binary/" not in u.path or not host:
-        return False
-    if host == (urlparse(fhir_base).hostname or "").lower():  # the configured tenant (or local mock)
-        return u.scheme in ("https", "http")
-    return ehr == "cerner" and u.scheme == "https" and (host.endswith(".cerner.com") or host.endswith(".oraclecloud.com"))
 
 
 # ---------- the job ----------
@@ -471,7 +454,7 @@ async def build_packet(c: FhirClient, plan: Plan, result: dict, on_status=None) 
 
     async def fetch(name: str, d: dict):
         url = c.url(d["binaryUrl"])  # ModMed can give relative links (Binary/abc)
-        if not binary_allowed(url, c.base, c.ehr):
+        if not c.binary_allowed(url):
             errors.append(f"{name}: URL not allowed")
             report(name, "failed", "URL not allowed")
             return None

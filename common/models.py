@@ -68,6 +68,7 @@ class PlanRequest(BaseModel):
     service_note: str
     use_llm: bool = True
     model: str | None = None  # deployment name; None = AOAI_DEPLOYMENT
+    ehr: str = "cerner"       # which EHR's guidance goes in the prompt
 
 
 class RunRequest(BaseModel):

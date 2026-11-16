@@ -21,6 +21,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY common ./common
+COPY ehrs ./ehrs
 COPY agent ./agent
 COPY worker ./worker
 COPY dev ./dev

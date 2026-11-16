@@ -7,7 +7,9 @@ validated against the vocabulary in doc_types.py and turned into a Plan: the
 LOINC codes to search, the DiagnosticReport categories, and the date windows.
 
 With use_llm on, any failure is raised as LlmError; there is no silent fallback.
-Nothing the model returns reaches Cerner without passing through clean_intent().
+Nothing the model returns reaches the EHR without passing through clean_intent().
+The system prompt is the shared rules below plus the chosen EHR's own guidance
+(ehrs/<ehr>.py PROMPT): what that EHR's record holds and how its notes are coded.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from agent.doc_types import (ALL_RECORDS_PHRASES, DATE_WINDOW_PURPOSES, DOCUMENT
                              FALLBACK_PHRASES, FALLBACK_STRATEGIES, MEASURES, MODES, PURPOSES,
                              RULES, TARGET_KINDS, TARGET_RULES, doc_label, obs_label)
 from agent.redact import RedactionError, redact
+from ehrs import get_ehr
 from common.models import (ClinicalIntent, ClinicalTarget, DateWindow, Plan, PlanItem,
                            ResourceGroup)
 
@@ -316,7 +319,7 @@ def llm_settings(model: str | None = None) -> dict:
     }
 
 
-SYSTEM_PROMPT = """You turn a health plan's chart-chase "service note" into a clinical retrieval intent for a FHIR (Cerner) record pull.
+SYSTEM_PROMPT = """You turn a health plan's chart-chase "service note" into a clinical retrieval intent for a FHIR record pull.
 Return ONLY a JSON object with exactly these keys:
 {
   "measure_codes": ["TRC" | "CBP" | "BPD" | "GSD", ...],
@@ -347,7 +350,12 @@ def _allowed_purposes() -> str:
     return "\n".join(lines)
 
 
-def build_messages(note: str, today: date | None = None) -> list[dict]:
+def system_prompt(ehr: str = "cerner") -> str:
+    """Shared rules, then the EHR's own guidance, then the allowed purposes."""
+    return "\n\n".join([SYSTEM_PROMPT, get_ehr(ehr).prompt, _allowed_purposes()])
+
+
+def build_messages(note: str, today: date | None = None, ehr: str = "cerner") -> list[dict]:
     """The exact chat messages sent to Azure OpenAI for a service note (PII/PHI redacted first)."""
     today = today or date.today()
     try:
@@ -355,7 +363,7 @@ def build_messages(note: str, today: date | None = None) -> list[dict]:
     except RedactionError as exc:
         raise LlmError(str(exc)) from exc
     return [
-        {"role": "system", "content": SYSTEM_PROMPT + "\n" + _allowed_purposes()},
+        {"role": "system", "content": system_prompt(ehr)},
         {"role": "user", "content": f"Today is {today.isoformat()}.\nService note:\n{note}"},
     ]
 
@@ -366,18 +374,18 @@ def validate_llm_json(raw: dict, note: str, today: date | None = None) -> Plan:
     return plan_from_intent(intent, "azure-openai", remarks=remarks, today=today)
 
 
-def llm_plan(note: str, today: date | None = None, model: str | None = None) -> Plan:
+def llm_plan(note: str, today: date | None = None, model: str | None = None, ehr: str = "cerner") -> Plan:
     if not llm_configured():
         raise LlmError("Azure OpenAI is not configured: set AOAI_ENDPOINT in .env")
     today = today or date.today()
     s = llm_settings(model)
     m = get_model(s["deployment"])
-    raw, usage = chat_json(m, build_messages(note, today), s["temperature"], s["timeout"])
+    raw, usage = chat_json(m, build_messages(note, today, ehr), s["temperature"], s["timeout"])
     plan = validate_llm_json(raw, note, today)
     plan.model = m.deployment
     plan.usage = usage
     return plan
 
 
-def make_plan(note: str, use_llm: bool = True, model: str | None = None) -> Plan:
-    return llm_plan(note, model=model) if use_llm else rules_plan(note)
+def make_plan(note: str, use_llm: bool = True, model: str | None = None, ehr: str = "cerner") -> Plan:
+    return llm_plan(note, model=model, ehr=ehr) if use_llm else rules_plan(note)

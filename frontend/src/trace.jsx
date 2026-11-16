@@ -80,7 +80,7 @@ function statusClass(e) {
 
 const SOURCE_LABEL = { app: "App", cerner: "Cerner", modmed: "ModMed" };
 
-export function TraceDock({ trace, open, onToggle, fhirBase, modmedBase }) {
+export function TraceDock({ trace, open, onToggle, bases: ehrBases = {} }) {
   const [filter, setFilter] = useState("all");
   const [errorsOnly, setErrorsOnly] = useState(false);
   const { entries, clear } = trace;
@@ -90,7 +90,7 @@ export function TraceDock({ trace, open, onToggle, fhirBase, modmedBase }) {
   const modmed = entries.filter((e) => e.source === "modmed");
   const errors = entries.filter(isError).length;
   const retries = [...cerner, ...modmed].filter((e) => e.attempt > 1).length;
-  const bases = { cerner: (fhirBase || "").replace(/\/$/, ""), modmed: (modmedBase || "").replace(/\/$/, "") };
+  const bases = Object.fromEntries(Object.entries(ehrBases).map(([id, b]) => [id, (b || "").replace(/\/$/, "")]));
 
   return (
     <aside className={`trace ${open ? "open" : ""}`} aria-label="API trace">

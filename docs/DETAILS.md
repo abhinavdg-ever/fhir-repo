@@ -21,12 +21,16 @@ frontend (React/Vite) ──/api──▶ agent/app.py (FastAPI) ──▶ agent
 ```
 common/
   models.py        plan and request contracts (Pydantic)
+ehrs/              one module per EHR: settings, FHIR client quirks, document-link rule, agent prompt
+  base.py          what every EHR provides (Ehr)
+  cerner.py        Oracle Health (Cerner): FHIR_BASE / FHIR_BEARER_TOKEN, *.cerner.com Binary hosts
+  modmed.py        ModMed EMA: OAuth password grant (ModMedAuth), own-host Binary only
 agent/
   app.py           FastAPI app: routes, serves frontend/dist
   planner.py       service note -> plan (Azure OpenAI or keyword rules), validation, date window
   doc_types.py     allow-list of LOINC document/result codes, title keywords, keyword rules
 worker/
-  fhir_client.py   async FHIR client (paging, Binary download, ModMed token) + resource flatteners
+  fhir_client.py   shared async FHIR client (paging, retries, Binary download) + resource flatteners
   main.py          handle_job (per-LOINC searches) and build_packet (in-memory zip)
 dev/
   mock_fhir.py     offline Cerner-shaped mock server
@@ -192,6 +196,8 @@ The **ModMed** tab works once these are set in `.env` (restart after editing). U
 | `MODMED_API_KEY` | the `x-api-key` from the ModMed developer portal, if your account has one |
 | `MODMED_TOKEN_BODY` | `auto` (form-encoded, then JSON), `form` or `json` |
 | `MODMED_DOC_DATE_PARAM` | `period` (default) or `date`: the date filter name on DocumentReference |
+
+The agent's system prompt is the shared rules plus each EHR's own guidance (`PROMPT` in `ehrs/cerner.py` / `ehrs/modmed.py`). For ModMed it says the record is outpatient specialty care with no inpatient or ED stays of its own, and that notes are often not LOINC-coded, so it prefers title matching. Switching the EHR tab clears the plan so it is rebuilt with that EHR's prompt; **View prompt** shows the exact text.
 
 How it works: the backend posts `grant_type=password` + username + password to the token URL (with `x-api-key` if set), caches the `access_token` until a minute before `expires_in`, renews it with the `refresh_token`, and on a 401 gets a new token and retries once. Every FHIR call sends `Authorization: Bearer …` (+ `x-api-key`) and goes through the same rate limiter and retries as Cerner. Relative document links (`Binary/abc`) are resolved against the ModMed base, and links to any other host are refused, so the token never leaves ModMed. Token calls show in the API trace without their body.
 

@@ -1,8 +1,7 @@
-"""Minimal async FHIR R4 client for Cerner (Oracle Health) Millennium and ModMed EMA.
+"""Minimal async FHIR R4 client shared by every EHR, plus the resource flatteners.
 
-Cerner: the open sandbox (no auth) or a secured tenant with a bearer token.
-ModMed EMA: OAuth2 password grant (ModMedAuth), token cached and refreshed.
-Swap in SMART backend-services auth for production.
+Each EHR subclasses FhirClient in its own module (ehrs/cerner.py, ehrs/modmed.py)
+for its auth, search-parameter quirks and the hosts its document links may use.
 
 All requests share one rate limiter (FHIR_MAX_RPS) and are retried on
 429 / 502 / 503 / 504 and on timeouts / dropped connections (FHIR_MAX_RETRIES), honouring
@@ -19,7 +18,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -100,85 +99,6 @@ def retry_after_seconds(response: httpx.Response, attempt: int) -> float:
     return min(wait, MAX_RETRY_WAIT)
 
 
-class ModMedAuth:
-    """ModMed EMA token: POST {token_url} with grant_type=password, username, password.
-
-    x-api-key goes on the token call and every FHIR call when an API key is set.
-    body_format: "form" (x-www-form-urlencoded), "json", or "auto" (form, then JSON).
-    The token is cached until a minute before it expires, then refreshed with the
-    refresh_token (or a new password grant). One instance is shared by every request.
-    """
-
-    def __init__(self, token_url: str, username: str, password: str,
-                 api_key: str | None = None, body_format: str = "auto"):
-        self.token_url, self.username, self.password = token_url, username, password
-        self.api_key, self.body_format = api_key, body_format
-        self._token: str | None = None
-        self._refresh: str | None = None
-        self._expires = 0.0
-        self._lock: asyncio.Lock | None = None
-        self._loop = None
-
-    def invalidate(self) -> None:
-        self._token, self._expires = None, 0.0
-
-    def _key(self) -> dict:
-        return {"x-api-key": self.api_key} if self.api_key else {}
-
-    async def headers(self) -> dict:
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._loop is not loop:  # one lock per event loop
-            self._lock, self._loop = asyncio.Lock(), loop
-        async with self._lock:
-            if not self._token or time.time() > self._expires - 60:
-                await self._fetch()
-        return {"Authorization": f"Bearer {self._token}", **self._key()}
-
-    async def _post(self, http: httpx.AsyncClient, data: dict) -> httpx.Response:
-        formats = ["form", "json"] if self.body_format == "auto" else [self.body_format]
-        r = None
-        for fmt in formats:
-            started = time.monotonic()
-            if fmt == "json":
-                r = await http.post(self.token_url, json=data, headers=self._key())
-            else:
-                r = await http.post(self.token_url, data=data, headers=self._key())
-            # Logged without the body: it carries the password.
-            CALL_LOG.add(method="POST", url=self.token_url, accept="application/json", status=r.status_code,
-                         attempt=1, ms=round((time.monotonic() - started) * 1000),
-                         error=None if r.status_code < 400 else r.reason_phrase,
-                         note=f"token ({data['grant_type']}, {fmt})", ehr="modmed")
-            if r.status_code < 400:
-                return r
-        return r
-
-    async def _fetch(self) -> None:
-        try:
-            async with httpx.AsyncClient(timeout=_env_float("FHIR_TIMEOUT", 60)) as http:
-                r = None
-                if self._refresh:
-                    r = await self._post(http, {"grant_type": "refresh_token", "refresh_token": self._refresh})
-                if r is None or r.status_code >= 400:
-                    r = await self._post(http, {"grant_type": "password",
-                                                "username": self.username, "password": self.password})
-        except httpx.HTTPError as e:
-            raise FhirError(0, self.token_url, f"ModMed token request failed: {type(e).__name__}: {e}") from e
-        if r.status_code >= 400:
-            raise FhirError(r.status_code, self.token_url, "ModMed token request failed: " + r.text[:300])
-        try:
-            body = r.json()
-        except ValueError:
-            body = {}
-        self._token = body.get("access_token")
-        if not self._token:
-            raise FhirError(502, self.token_url, "ModMed token response had no access_token")
-        self._refresh = body.get("refresh_token") or self._refresh
-        try:
-            self._expires = time.time() + float(body.get("expires_in") or 3600)
-        except (TypeError, ValueError):
-            self._expires = time.time() + 3600
-
-
 class SearchResults(list):
     """A list of resources that remembers whether paging stopped early."""
 
@@ -189,13 +109,14 @@ class SearchResults(list):
 
 
 class FhirClient:
-    def __init__(self, base: str, token: str | None = None, timeout: float | None = None,
-                 auth: ModMedAuth | None = None, doc_date_param: str = "period", ehr: str = "cerner"):
+    """A plain FHIR R4 client. EHR modules override the hooks below."""
+
+    ehr = "fhir"              # shown in the API trace
+    doc_date_param = "period"  # DocumentReference date filter name
+
+    def __init__(self, base: str, token: str | None = None, timeout: float | None = None):
         timeout = timeout or _env_float("FHIR_TIMEOUT", 60)
         self.base = base.rstrip("/") + "/"
-        self.auth = auth
-        self.doc_date_param = doc_date_param  # DocumentReference date filter: Cerner period, some servers date
-        self.ehr = ehr  # which EHR this client talks to ("cerner" | "modmed"), for the call log and URL checks
         headers = {"Accept": FHIR_JSON}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -207,6 +128,27 @@ class FhirClient:
     def url(self, path: str) -> str:
         return path if path.startswith("http") else urljoin(self.base, path)
 
+    # ---- hooks for EHR modules ----
+    async def auth_headers(self) -> dict:
+        """Headers added to every request (e.g. a bearer token fetched on demand)."""
+        return {}
+
+    async def reauthenticate(self) -> bool:
+        """Called on a 401. Return True to retry the request once with fresh auth_headers()."""
+        return False
+
+    def binary_allowed(self, url: str) -> bool:
+        """Only fetch Binary URLs on this server, so the download endpoints are not an open
+        proxy and credentials never go to another host. `url` must be absolute."""
+        try:
+            u = urlparse(url)
+        except ValueError:
+            return False
+        host = (u.hostname or "").lower()
+        if "/Binary/" not in u.path or not host:
+            return False
+        return host == (urlparse(self.base).hostname or "").lower() and u.scheme in ("https", "http")
+
     async def _get(self, url: str, **kwargs) -> httpx.Response:
         rps = _env_float("FHIR_MAX_RPS", 3)
         retries = int(_env_float("FHIR_MAX_RETRIES", 4))
@@ -215,8 +157,9 @@ class FhirClient:
         reauthed = False
         attempt = 0
         while True:
-            if self.auth:
-                kwargs["headers"] = {**(kwargs.get("headers") or {}), **await self.auth.headers()}
+            extra = await self.auth_headers()
+            if extra:
+                kwargs["headers"] = {**(kwargs.get("headers") or {}), **extra}
             await LIMITER.wait(rps)
             started = time.monotonic()
             try:
@@ -236,10 +179,8 @@ class FhirClient:
             CALL_LOG.add(method="GET", url=str(r.request.url), accept=accept, status=r.status_code,
                          attempt=attempt + 1, ms=round((time.monotonic() - started) * 1000),
                          error=None if r.status_code < 400 else r.reason_phrase, ehr=self.ehr)
-            if r.status_code == 401 and self.auth and not reauthed:
-                # The token expired or was revoked early: get a new one and try once more.
-                self.auth.invalidate()
-                reauthed = True
+            if r.status_code == 401 and not reauthed and await self.reauthenticate():
+                reauthed = True  # the token expired or was revoked early: once more with a new one
                 continue
             if r.status_code not in RETRY_STATUSES or attempt == retries:
                 return r
@@ -302,7 +243,7 @@ class FhirClient:
 
     # ---- DocumentReference ----
     def _doc_window(self, start: str | None, end: str | None) -> list[tuple[str, str]]:
-        """Cerner: period twice, ge + lt, same precision. ModMed may want `date` (MODMED_DOC_DATE_PARAM)."""
+        """ge + lt on doc_date_param (period by default), same precision."""
         if not (start and end):
             return []
         return [(self.doc_date_param, f"ge{start}"), (self.doc_date_param, f"lt{end}")]

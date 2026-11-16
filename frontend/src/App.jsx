@@ -60,18 +60,19 @@ function packetResult(run) {
 const checkedOnly = (items) => items.filter((i) => i.on).map(({ on, ...rest }) => rest);
 
 // EHR sources, each with its site's favicon (frontend/public/ehr/): Oracle's for Cerner (now Oracle Health), ModMed's.
-// ModMed is usable once the backend has its MODMED_* settings (health.modmedReady).
+// Whether each one is connected, its FHIR base and any missing .env settings come from /api/health.
 const EHRS = [
-  { id: "cerner", name: "Cerner", logo: "/ehr/cerner.png", badge: "Beta", ready: () => true },
-  { id: "modmed", name: "ModMed", logo: "/ehr/modmed.png", badge: "In Dev", ready: (h) => !!h?.modmedReady },
+  { id: "cerner", name: "Cerner", logo: "/ehr/cerner.png", badge: "Beta" },
+  { id: "modmed", name: "ModMed", logo: "/ehr/modmed.png", badge: "In Dev" },
 ];
+const ehrStatus = (health, id) => health?.ehrs?.find((e) => e.id === id) || {};
 
 export default function App() {
   const [health, setHealth] = useState(null);
   const [ehrId, setEhrId] = useState("cerner");
   const ehr = EHRS.find((e) => e.id === ehrId);
-  const ehrReady = ehr.ready(health);
-  const ehrBase = ehrId === "cerner" ? health?.fhirBase : health?.modmedFhirBase;
+  const { ready: ehrReady = false, base: ehrBase, missing: ehrMissing = [] } = ehrStatus(health, ehrId);
+  const cernerBase = ehrStatus(health, "cerner").base;
   const [catalog, setCatalog] = useState({ documents: [], observations: [] });
   const [note, setNote] = useState(SAMPLES.TRC);
   const [useLlm, setUseLlm] = useState(true);
@@ -330,12 +331,15 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // Another EHR means another member record: keep the request and plan, drop the member and results.
+  // Another EHR means another member record and another agent prompt: keep the service note,
+  // drop the plan, the member and the results.
   const switchEhr = (id) => {
     if (id === ehrId) return;
     runAbort.current?.abort();
     api.setEhr(id);
     setEhrId(id);
+    setPlan(null);
+    setPrompt(null);
     setPatients(null);
     setPatientId("");
     setRun(null);
@@ -358,7 +362,7 @@ export default function App() {
   const selected = plan
     ? [plan.documents, plan.observations, plan.reports || [], plan.encounters || []].reduce((n, list) => n + list.filter((i) => i.on).length, 0)
     : 0;
-  const demos = ehrId === "cerner" ? demoPatientsFor(health?.fhirBase) : [];
+  const demos = ehrId === "cerner" ? demoPatientsFor(cernerBase) : [];
   const demoHint = demos.find((p) => p.id === name || (p.name === name && p.dob === dob))?.hint;
   const runPacket = packet && run && packet.runId === run.id ? packet : null;
 
@@ -398,11 +402,11 @@ export default function App() {
         <div className="ehr-tabs" role="tablist" aria-label="EHR">
           {EHRS.map((e) => (
             <button key={e.id} role="tab" aria-selected={e.id === ehrId}
-              className={`ehr-tab ${e.id === ehrId ? "active" : ""} ${e.ready(health) ? "" : "pending"}`}
+              className={`ehr-tab ${e.id === ehrId ? "active" : ""} ${ehrStatus(health, e.id).ready ? "" : "pending"}`}
               onClick={() => switchEhr(e.id)}>
               <img src={e.logo} alt="" className="ehr-logo" />
               <span className="ehr-name">{e.name}</span>
-              {e.badge && <span className={`chip ${e.ready(health) ? "ok" : "warn"} ehr-badge`}>{e.badge}</span>}
+              {e.badge && <span className={`chip ${ehrStatus(health, e.id).ready ? "ok" : "warn"} ehr-badge`}>{e.badge}</span>}
             </button>
           ))}
         </div>
@@ -413,9 +417,9 @@ export default function App() {
             <div>
               <h2>{ehr.name} isn't connected</h2>
               <p className="hint">Retrieval works the same way: the service note is translated into a LOINC plan, then the
-                member's records are pulled from {ehr.name}. To connect it, set <code>MODMED_FHIR_BASE</code>,{" "}
-                <code>MODMED_TOKEN_URL</code>, <code>MODMED_USERNAME</code> and <code>MODMED_PASSWORD</code> in <code>.env</code>{" "}
-                and restart the app.</p>
+                member's records are pulled from {ehr.name}. To connect it, set{" "}
+                {ehrMissing.map((name, i) => <React.Fragment key={name}>{i ? ", " : ""}<code>{name}</code></React.Fragment>)}{" "}
+                in <code>.env</code> and restart the app.</p>
               <button className="ghost" onClick={() => switchEhr("cerner")}>Go to Cerner</button>
             </div>
           </section>
@@ -645,7 +649,7 @@ export default function App() {
         </>)}
       </main>
 
-      <TraceDock trace={trace} open={traceOpen} onToggle={() => setTraceOpen((o) => !o)} fhirBase={health?.fhirBase} modmedBase={health?.modmedFhirBase} />
+      <TraceDock trace={trace} open={traceOpen} onToggle={() => setTraceOpen((o) => !o)} bases={Object.fromEntries((health?.ehrs || []).map((e) => [e.id, e.base]))} />
     </div>
   );
 }
