@@ -16,9 +16,10 @@ import os
 import random
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -33,6 +34,39 @@ def _env_float(name: str, default: float) -> float:
         return float(os.getenv(name, "") or default)
     except ValueError:
         return default
+
+
+# Cerner sends timestamps in UTC, so an evening visit in Denver carries the next day's date.
+# Dates shown and filtered on are local to this zone; searches reach DATE_BUFFER_DAYS further
+# each way and the results are cut back to the window by local date.
+FHIR_TZ = ZoneInfo(os.getenv("FHIR_TZ", "").strip() or "America/Denver")
+DATE_BUFFER_DAYS = max(0, int(_env_float("FHIR_DATE_BUFFER_DAYS", 1)))
+
+
+def local_date(stamp: str | None) -> str:
+    """The calendar date of a FHIR date/dateTime in FHIR_TZ. Date-only and zone-less values are kept as given."""
+    if not stamp:
+        return ""
+    if len(stamp) <= 10:
+        return stamp
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return stamp[:10]
+    if moment.tzinfo is None:
+        return moment.date().isoformat()
+    return moment.astimezone(FHIR_TZ).date().isoformat()
+
+
+def shift_day(day: str, days: int) -> str:
+    return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+
+
+def in_window(day: str | None, start: str | None, end: str | None) -> bool:
+    """start <= day < end. Undated or partial dates (year, year-month) are kept."""
+    if not day or len(day) < 10:
+        return True
+    return (not start or day >= start) and (not end or day < end)
 
 
 class RateLimiter:
@@ -246,6 +280,7 @@ class FhirClient:
         """ge + lt on doc_date_param (period by default), same precision."""
         if not (start and end):
             return []
+        start, end = shift_day(start, -DATE_BUFFER_DAYS), shift_day(end, DATE_BUFFER_DAYS)
         return [(self.doc_date_param, f"ge{start}"), (self.doc_date_param, f"lt{end}")]
 
     async def documents_by_loinc(self, pid: str, code: str, start: str | None, end: str | None) -> list[dict]:
@@ -272,9 +307,9 @@ class FhirClient:
         """start or end may be None (e.g. any_history: no lower bound)."""
         params = [("patient", pid), ("code", ",".join(f"{LOINC}|{c}" for c in codes)), ("_count", "200")]
         if start:
-            params.append(("date", f"ge{start}"))
+            params.append(("date", f"ge{shift_day(start, -DATE_BUFFER_DAYS)}"))
         if end:
-            params.append(("date", f"lt{end}"))
+            params.append(("date", f"lt{shift_day(end, DATE_BUFFER_DAYS)}"))
         return await self.search("Observation", params)
 
     # ---- DiagnosticReport / Encounter: Cerner wants a time on these date filters ----
@@ -282,9 +317,9 @@ class FhirClient:
     def _timestamp_window(start: str | None, end: str | None) -> list[tuple[str, str]]:
         params = []
         if start:
-            params.append(("date", f"ge{start}T00:00:00Z"))
+            params.append(("date", f"ge{shift_day(start, -DATE_BUFFER_DAYS)}T00:00:00Z"))
         if end:
-            params.append(("date", f"lt{end}T00:00:00Z"))
+            params.append(("date", f"lt{shift_day(end, DATE_BUFFER_DAYS)}T00:00:00Z"))
         return params
 
     async def diagnostic_reports(self, pid: str, category: str, start: str | None, end: str | None) -> SearchResults:
@@ -373,7 +408,7 @@ def doc_summary(d: dict) -> dict:
     best = next((a for a in atts if a.get("contentType") == "application/pdf"), atts[0] if atts else {})
     return {
         "id": d.get("id"), "status": d.get("status"), "docStatus": d.get("docStatus"),
-        "title": title, "loinc": loincs, "localCodes": local, "date": when[:10],
+        "title": title, "loinc": loincs, "localCodes": local, "date": local_date(when),
         "author": ", ".join(a.get("display", "") for a in d.get("author", []) if a.get("display")),
         "encounter": ", ".join(e.get("reference", "") for e in ctx.get("encounter", [])),
         "contentType": best.get("contentType"), "binaryUrl": best.get("url"),
@@ -390,7 +425,7 @@ def obs_summary(o: dict) -> dict:
     parts = [val(c) for c in o.get("component", [])]
     value = " / ".join(p for p in parts if p) if parts else val(o)
     return {
-        "id": o.get("id"), "date": (o.get("effectiveDateTime") or o.get("issued") or "")[:10],
+        "id": o.get("id"), "date": local_date(o.get("effectiveDateTime") or o.get("issued")),
         "name": code.get("text") or next((c.get("display") for c in code.get("coding", []) if c.get("display")), ""),
         "loinc": [c.get("code") for c in code.get("coding", []) if c.get("system") == LOINC],
         "value": value, "status": o.get("status"),
@@ -411,7 +446,7 @@ def report_summary(r: dict) -> dict:
         "id": f"DR-{r.get('id')}", "status": r.get("status"), "docStatus": r.get("status"),
         "title": code.get("text") or next((c.get("display") for c in code.get("coding", []) if c.get("display")), "") or "Lab report",
         "loinc": [c.get("code") for c in code.get("coding", []) if c.get("system") == LOINC],
-        "localCodes": [], "date": when[:10],
+        "localCodes": [], "date": local_date(when),
         "author": ", ".join(p.get("display", "") for p in r.get("performer", []) if p.get("display")),
         "encounter": (r.get("encounter") or {}).get("reference", ""),
         "contentType": best.get("contentType"), "binaryUrl": best.get("url"),
@@ -428,8 +463,8 @@ def encounter_summary(e: dict) -> dict:
     return {
         "id": e.get("id"), "status": e.get("status"), "class": cls.get("code") or "", "classDisplay": cls.get("display") or "",
         "type": next((t.get("text") for t in e.get("type", []) if t.get("text")), ""),
-        "start": (period.get("start") or "")[:10], "end": (period.get("end") or "")[:10],
-        "date": (period.get("start") or "")[:10],
+        "start": local_date(period.get("start")), "end": local_date(period.get("end")),
+        "date": local_date(period.get("start")),
         "facility": facility,
         "reason": next((r.get("text") for r in e.get("reasonCode", []) if r.get("text")), ""),
         "dischargeDisposition": (hosp.get("dischargeDisposition") or {}).get("text") or "",

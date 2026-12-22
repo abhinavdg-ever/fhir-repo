@@ -483,7 +483,8 @@ def test_modmed_token_is_fetched_cached_and_renewed_on_401(monkeypatch):
 def test_modmed_date_param_on_document_searches():
     from worker.fhir_client import FhirClient
     c = ModMedClient("https://x.example/fhir", ModMedAuth("u", "u", "p"), doc_date_param="date")
-    assert c._doc_window("2026-01-01", "2027-01-01") == [("date", "ge2026-01-01"), ("date", "lt2027-01-01")]
+    # One buffer day each side; results are cut back to the window by local date afterwards.
+    assert c._doc_window("2026-01-01", "2027-01-01") == [("date", "ge2025-12-31"), ("date", "lt2027-01-02")]
     assert FhirClient("https://x.example/fhir")._doc_window(None, None) == []
 
 
@@ -494,3 +495,23 @@ def test_prompt_carries_the_ehr_guidance():
     assert "ModMed EMA" in modmed and '"title_match"' in modmed
     assert "Allowed purposes" in modmed and '"measure_codes"' in modmed  # shared rules stay
     assert client.post("/api/prompt", json={"service_note": "x", "ehr": "epic"}).status_code == 400
+
+
+def test_local_date_uses_denver_time():
+    from worker.fhir_client import local_date
+    assert local_date("2026-01-12T03:00:00Z") == "2026-01-11"         # 11 Jan 20:00 MST
+    assert local_date("2026-07-12T03:00:00.000Z") == "2026-07-11"     # 11 Jul 21:00 MDT
+    assert local_date("2026-01-12T07:00:00Z") == "2026-01-12"         # midnight in Denver
+    assert local_date("2026-01-11T20:00:00-07:00") == "2026-01-11"
+    assert local_date("2026-01-11") == "2026-01-11"
+    assert local_date("2026-01") == "2026-01"
+    assert local_date(None) == ""
+
+
+def test_in_window_keeps_local_days_only():
+    from worker.fhir_client import in_window
+    assert in_window("2026-01-11", "2026-01-11", "2026-01-12")
+    assert not in_window("2026-01-12", "2026-01-11", "2026-01-12")
+    assert not in_window("2026-01-10", "2026-01-11", "2026-01-12")
+    assert in_window("", "2026-01-11", "2026-01-12")
+    assert in_window("2026-01-11", None, None)

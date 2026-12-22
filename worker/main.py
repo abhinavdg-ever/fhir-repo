@@ -20,7 +20,7 @@ from collections import Counter
 
 from agent.doc_types import DOCUMENT_CODES, GAP_NOTATION, PURPOSES
 from common.models import Plan, RunRequest
-from worker.fhir_client import (FhirClient, FhirError, doc_summary, encounter_summary, obs_summary,
+from worker.fhir_client import (FhirClient, FhirError, doc_summary, encounter_summary, in_window, obs_summary,
                                 patient_summary, report_summary)
 
 INPATIENT_CLASSES = set(PURPOSES["Encounter"]["inpatient_stays"]["codes"])
@@ -127,7 +127,8 @@ async def run_job_events(c: FhirClient, req: RunRequest):
         async with sem:
             try:
                 docs = await c.documents_by_loinc(req.patient_id, item.code, start, end)
-                kept = [d for d in docs if d.get("status") != "entered-in-error"]
+                kept = [d for d in docs if d.get("status") != "entered-in-error"
+                        and in_window(doc_summary(d)["date"], start, end)]
                 return item, kept, None, docs
             except FhirError as e:
                 return item, [], str(e), None
@@ -162,6 +163,8 @@ async def run_job_events(c: FhirClient, req: RunRequest):
                 if r.get("status") == "entered-in-error":
                     continue
                 s = report_summary(r)
+                if not in_window(s["date"], start, end):
+                    continue
                 s.update(matchedBy="report", duplicate=False, file=file_name(s, "Lab-report"))
                 row["docs"].append(s)
         except FhirError as e:
@@ -178,8 +181,12 @@ async def run_job_events(c: FhirClient, req: RunRequest):
             found = await c.encounters(req.patient_id, start, end)
             enc_request, enc_truncated = getattr(found, "request_url", ""), getattr(found, "truncated", False)
             for e in found:
-                if e.get("status") != "entered-in-error":
-                    encounters_by_id[e.get("id")] = encounter_summary(e)
+                if e.get("status") == "entered-in-error":
+                    continue
+                v = encounter_summary(e)
+                # A visit counts if any part of it falls in the window.
+                if in_window(v["start"], None, end) and in_window(v["end"], start, None):
+                    encounters_by_id[e.get("id")] = v
             # The visits the fetched notes belong to, looked up by id: Cerner's encounter listing can be
             # hundreds of undated registrations deep, so real stays may never appear in it.
             linked = {ref.rsplit("/", 1)[-1] for row in rows_by_code.values() for d in row["docs"]
@@ -272,6 +279,8 @@ async def run_job_events(c: FhirClient, req: RunRequest):
                 if d.get("id") in seen or d.get("status") == "entered-in-error":
                     continue
                 s = doc_summary(d)
+                if not in_window(s["date"], start, end):
+                    continue
                 # Title matching is for notes Cerner never coded with LOINC; a note that has a
                 # different LOINC code is a different document type and goes to "other".
                 if req.title_fallback and rows and not s.get("loinc"):
@@ -305,7 +314,8 @@ async def run_job_events(c: FhirClient, req: RunRequest):
     if p.observations:
         try:
             obs = await c.observations(req.patient_id, [o.code for o in p.observations], obs_start, obs_end)
-            observations = sorted((obs_summary(o) for o in obs), key=lambda o: o["date"], reverse=True)
+            observations = sorted((s for s in map(obs_summary, obs) if in_window(s["date"], obs_start, obs_end)),
+                                  key=lambda o: o["date"], reverse=True)
             obs_truncated = getattr(obs, "truncated", False)
         except FhirError as e:
             obs_error = str(e)
