@@ -6,3 +6,7 @@ __pycache__/
 node_modules/
 .DS_Store
 ._*
+
+# UAT matcher output: OCR text and reports hold PHI
+.ocr_cache/
+uat_match_report*
