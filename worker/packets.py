@@ -26,6 +26,8 @@ class PacketJob:
     error: str | None = None
     failed: int = 0
     zip_bytes: bytes | None = None
+    analysis: str = "pending"     # Document Intelligence: pending | running | done | off | failed: ...
+    inventory: list[dict] = field(default_factory=list)
     created: float = field(default_factory=time.time)
     task: asyncio.Task | None = None
 
@@ -34,7 +36,8 @@ class PacketJob:
         for f in self.files.values():
             counts[f["status"]] = counts.get(f["status"], 0) + 1
         return {"job": self.id, "state": self.state, "error": self.error, "zipName": self.zip_name,
-                "failed": self.failed, "counts": counts, "files": self.files}
+                "failed": self.failed, "counts": counts, "files": self.files,
+                "analysis": self.analysis, "inventory": self.inventory}
 
 
 JOBS: dict[str, PacketJob] = {}
@@ -54,10 +57,15 @@ def start_packet_job(make_client, plan: Plan, result: dict) -> PacketJob:
     def on_status(name: str, status: str, error: str | None = None) -> None:
         job.files[name] = {"status": status, "error": error}
 
+    def on_analysis(state: str, inventory: list[dict] | None = None) -> None:
+        job.analysis = state
+        if inventory is not None:
+            job.inventory = inventory
+
     async def run() -> None:
         c = make_client()
         try:
-            buf, _, job.failed = await build_packet(c, plan, result, on_status)
+            buf, _, job.failed = await build_packet(c, plan, result, on_status, on_analysis)
             job.zip_bytes = buf.getvalue()
             job.state = "ready"
         except Exception as e:  # report it on the job instead of losing it in a background task

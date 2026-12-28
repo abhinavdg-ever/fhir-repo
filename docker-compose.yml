@@ -18,8 +18,27 @@ services:
       # The container always listens on 8000; HOST_PORT is what the VM exposes.
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
+      # Downloaded files go to the Document Intelligence API (same patient, duplicates -> inventory.csv).
+      # DOCINTEL_URL= (empty) in the shell turns it off.
+      DOCINTEL_URL: ${DOCINTEL_URL-http://document-intelligence:8001}
+    depends_on: [document-intelligence]
     ports:
       - "${HOST_PORT:-1000}:8000"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Reads downloaded files with Tesseract (or Azure AI Document Intelligence: DOCINTEL_ENGINE=azure).
+  # Only the app reaches it; it has no port on the VM.
+  document-intelligence:
+    build: {context: ., dockerfile: document_intelligence_api/Dockerfile}
+    image: document-intelligence-api:latest
+    container_name: document-intelligence-api
+    volumes:
+      - ./.env:/app/.env:ro
     restart: unless-stopped
     logging:
       driver: json-file

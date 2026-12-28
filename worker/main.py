@@ -3,8 +3,9 @@
 run_job_events() one DocumentReference search per LOINC code (+ optional title
                  sweep) and one Observation search, yielding progress as it goes
 handle_job()     the same, returning only the final result
-build_packet()  download every non-duplicate note and zip it with the
-                biographical and missing-items sheets; nothing touches disk
+build_packet()  download every non-duplicate note, have the Document Intelligence API check it
+                (worker/doc_intel.py), and zip it with the biographical and missing-items
+                sheets and inventory.csv; nothing touches disk
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from collections import Counter
 
 from agent.doc_types import DOCUMENT_CODES, GAP_NOTATION, PURPOSES
 from common.models import Plan, RunRequest
+from worker import doc_intel
 from worker.fhir_client import (FhirClient, FhirError, doc_summary, encounter_summary, in_window, obs_summary,
                                 patient_summary, report_summary)
 
@@ -434,15 +436,20 @@ def crlf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\n", "\r\n")
 
 
-def packet_docs(result: dict) -> dict[str, dict]:
-    """The notes that go in the packet, keyed by file name (duplicates and file-less notes skipped)."""
-    out: dict[str, dict] = {}
+def packet_entries(result: dict) -> dict[str, tuple[dict, str, str]]:
+    """file name -> (note, document type label, code) for the notes that go in the packet
+    (notes found by two codes and file-less notes skipped)."""
+    out: dict[str, tuple[dict, str, str]] = {}
     for r in result.get("rows", []):
         for d in r.get("docs", []):
             if d.get("duplicate") or not d.get("binaryUrl"):
                 continue
-            out.setdefault(d.get("file") or file_name(d, r.get("label", "note")), d)
+            out.setdefault(d.get("file") or file_name(d, r.get("label", "note")), (d, r.get("label", ""), r.get("code", "")))
     return out
+
+
+def packet_docs(result: dict) -> dict[str, dict]:
+    return {name: d for name, (d, _, _) in packet_entries(result).items()}
 
 
 def zip_name_for(result: dict) -> str:
@@ -450,22 +457,27 @@ def zip_name_for(result: dict) -> str:
     return f"{safe(pt.get('name', 'member')) or 'member'}_{pt.get('birthDate') or 'nodob'}_packet.zip"
 
 
-async def build_packet(c: FhirClient, plan: Plan, result: dict, on_status=None) -> tuple[io.BytesIO, str, int]:
+async def build_packet(c: FhirClient, plan: Plan, result: dict, on_status=None,
+                       on_analysis=None) -> tuple[io.BytesIO, str, int]:
     """Download every packet note and zip it with the sheets. Returns (zip buffer, file name, failures).
 
     on_status(file_name, status, error) is called as each file moves through
     "downloading" -> "done" | "failed", so a caller can show per-file progress.
+    on_analysis(state, inventory) is called with "running", then "done" | "failed: ..." | "off"
+    and the inventory rows.
     """
     pt = result.get("patient") or {}
-    docs = packet_docs(result)
+    entries = packet_entries(result)
+    docs = {name: d for name, (d, _, _) in entries.items()}
     sem = asyncio.Semaphore(max(1, DOWNLOAD_CONCURRENCY))
-    errors: list[str] = []
+    errors: dict[str, str] = {}
     report = on_status or (lambda name, status, error=None: None)
+    analysis_report = on_analysis or (lambda state, inventory=None: None)
 
     async def fetch(name: str, d: dict):
         url = c.url(d["binaryUrl"])  # ModMed can give relative links (Binary/abc)
         if not c.binary_allowed(url):
-            errors.append(f"{name}: URL not allowed")
+            errors[name] = "URL not allowed"
             report(name, "failed", "URL not allowed")
             return None
         async with sem:
@@ -474,7 +486,7 @@ async def build_packet(c: FhirClient, plan: Plan, result: dict, on_status=None) 
                 data, _ = await c.download_binary(url, d.get("contentType"))
             except Exception as e:  # keep going; list it in download-errors.txt
                 message = str(e)[:300]
-                errors.append(f"{name}: {message}")
+                errors[name] = message
                 report(name, "failed", message)
                 return None
             report(name, "done")
@@ -482,14 +494,29 @@ async def build_packet(c: FhirClient, plan: Plan, result: dict, on_status=None) 
 
     files = [f for f in await asyncio.gather(*(fetch(n, d) for n, d in docs.items())) if f]
 
+    # Same patient and duplicate checks; an exact duplicate of an earlier note leaves the packet.
+    analysis, analysis_error = {}, None
+    if doc_intel.configured():
+        analysis_report("running")
+        try:
+            analysis = await doc_intel.analyze([(n, data, docs[n]) for n, data in files], pt.get("name", ""))
+        except Exception as e:  # the packet still goes out, without the checks
+            analysis_error = f"Document Intelligence API: {str(e)[:300]}"
+    dropped = {n for n, a in analysis.items() if a.get("duplicateOf")} if doc_intel.drop_duplicates() else set()
+    inventory = doc_intel.inventory_rows(entries, {n for n, _ in files}, errors, analysis, analysis_error, dropped)
+    analysis_report(("failed: " + analysis_error) if analysis_error else ("done" if doc_intel.configured() else "off"),
+                    inventory)
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         # The sheets use Windows line endings so they read correctly in any Notepad.
         z.writestr("00_biographical-sheet.txt", crlf(bio_sheet(pt)))
         for name, data in sorted(files):
-            z.writestr(name, data)
+            if name not in dropped:
+                z.writestr(name, data)
+        z.writestr("inventory.csv", doc_intel.inventory_csv(inventory))
         z.writestr("missing-items.txt", crlf(missing_sheet(pt, plan, result)))
         if errors:
-            z.writestr("download-errors.txt", crlf("\n".join(errors) + "\n"))
+            z.writestr("download-errors.txt", crlf("\n".join(f"{n}: {e}" for n, e in errors.items()) + "\n"))
     buf.seek(0)
     return buf, zip_name_for(result), len(errors)

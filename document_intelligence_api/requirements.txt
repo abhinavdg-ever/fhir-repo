@@ -1,0 +1,8 @@
+fastapi==0.115.*
+uvicorn[standard]==0.32.*
+httpx==0.27.*
+python-dotenv==1.*
+python-multipart==0.0.*   # file uploads
+pypdfium2==4.*            # PDF text layer and page images (no poppler needed)
+pillow==11.*
+# plus the tesseract program: apt install tesseract-ocr | brew install tesseract | Windows: UB Mannheim installer

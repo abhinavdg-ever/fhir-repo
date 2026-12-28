@@ -81,6 +81,33 @@ docker compose up -d --build
 
 Open **http://<vm-ip>:1000**. To update: `git pull && docker compose up -d --build`. Logs: `docker compose logs -f app`.
 
+## 6. Document Intelligence API (same patient and duplicates)
+
+A separate service that the app calls after a packet downloads. For each file it:
+- reads every page: the PDF's own text where it has one, otherwise **Tesseract**, or **Azure AI Document
+  Intelligence** with `DOCINTEL_ENGINE=azure`;
+- marks **Same Patient** (Yes, Last name only or No) and the pages the member's name is on;
+- compares it with the files before it (by date; for the same date, the order sent). The earlier file is always the one kept:
+  - **Duplicate Of** X: the same file, or the same text. It is left out of the packet.
+  - **Partial Duplicate Of** Y: text at least 98% alike, or one file contained in the other. It stays in, flagged.
+  - Each page also names the earlier page it repeats.
+
+The results go into `inventory.csv` in the packet zip, one row per file. The packet job's status also returns them as `inventory`.
+
+- **Docker:** `docker compose up -d --build` starts it next to the app and connects the two.
+- **Without Docker:** install Tesseract (macOS `brew install tesseract`, Linux `apt install tesseract-ocr`,
+  Windows the UB Mannheim installer, added to PATH). Then, in a second terminal: `.venv/bin/python -m document_intelligence_api`
+  (Windows `.venv\Scripts\python -m document_intelligence_api`). Set `DOCINTEL_URL=http://127.0.0.1:8001` in `.env`
+  and restart the app.
+
+Settings are under "Document Intelligence API" in `.env.example`. To call it directly:
+
+```bash
+curl -F patient_name="Vaughn, John" -F files=@note1.pdf -F files=@note2.pdf \
+     -F 'documents=[{"file":"note1.pdf","date":"2026-01-05"},{"file":"note2.pdf","date":"2026-02-01"}]' \
+     http://127.0.0.1:8001/v1/analyze
+```
+
 ## Script options
 
 | macOS / Linux | Windows | What it does |
