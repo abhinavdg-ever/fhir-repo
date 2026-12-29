@@ -10,3 +10,6 @@ node_modules/
 # UAT matcher output: OCR text and reports hold PHI
 .ocr_cache/
 uat_match_report*
+
+# cerner-billing test tool: raw FHIR responses hold PHI
+cerner-billing/out/
