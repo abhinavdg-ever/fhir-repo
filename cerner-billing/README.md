@@ -21,6 +21,12 @@ encounters, financial accounts, guarantor balance, charges and coverage.
 prints `enabled` or `REFUSED`, then carries on with the enabled ones, so you see exactly
 what Copper Queen has switched on (e.g. Encounter yes, ChargeItem no).
 
+## CERTIFICATE_VERIFY_FAILED
+
+On a corporate network that inspects HTTPS, set `USE_SYSTEM_CERTS=true` in `.env` (or pass `--system-certs`)
+and `pip install -r requirements.txt` again (adds truststore). Certificates are still checked, against
+the Windows certificate store instead of Python's own list.
+
 ## Reading the output
 
 - "Scopes granted" lists what the facility enabled for your app. If Account, ChargeItem or

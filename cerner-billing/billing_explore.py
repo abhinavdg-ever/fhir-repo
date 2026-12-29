@@ -159,17 +159,27 @@ def main():
     ap.add_argument("--open", action="store_true", help="use the public Cerner sandbox, no login")
     ap.add_argument("--env", default=".env")
     ap.add_argument("--scopes", help="space-separated scopes to request (overrides SCOPES in .env)")
+    ap.add_argument("--system-certs", action="store_true",
+                    help="trust the Windows/macOS certificate store (corporate HTTPS inspection: "
+                         "CERTIFICATE_VERIFY_FAILED); same as USE_SYSTEM_CERTS=true in .env")
     ap.add_argument("--check-scopes", action="store_true",
                     help="only get a token and report which scopes the facility enabled, then stop")
     a = ap.parse_args()
     if not a.check_scopes and not a.patient and not (a.name and a.dob):
         ap.error("give --patient, or --name and --dob (or use --check-scopes)")
 
+    load_dotenv(a.env, override=True)
+    if a.system_certs or os.getenv("USE_SYSTEM_CERTS", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            import truststore
+        except ImportError:
+            sys.exit("USE_SYSTEM_CERTS needs truststore: pip install truststore")
+        truststore.inject_into_ssl()  # before the first HTTPS call
+
     # 1. connect
     if a.open:
         fhir, granted = Fhir(OPEN_BASE), "(open sandbox: no token)"
     else:
-        load_dotenv(a.env, override=True)
         need = ["FHIR_BASE", "TOKEN_URL"]
         cid = os.getenv("CLIENT_ID") or os.getenv("CERNER_CLIENT_ID")
         sec = os.getenv("CLIENT_SECRET") or os.getenv("CERNER_CLIENT_SECRET")
