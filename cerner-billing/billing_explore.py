@@ -26,11 +26,42 @@ What it does
 The out/ folder holds PHI. Keep it on your machine, out of git, and delete it when done.
 """
 import argparse, base64, json, os, sys, time
-from datetime import date
 from pathlib import Path
 
-import requests
 from dotenv import load_dotenv
+
+HERE = Path(__file__).resolve().parent
+
+
+def _env_path():
+    """--env from the command line (read before argparse: certificates must be set up before requests loads)."""
+    for i, arg in enumerate(sys.argv):
+        if arg == "--env" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if arg.startswith("--env="):
+            return arg.split("=", 1)[1]
+    return ".env"
+
+
+# Settings: --env (default .env in the current folder), then cerner-billing/.env, then the repo's .env.
+# Values already set win, so the nearest file decides.
+for _f in (_env_path(), HERE / ".env", HERE.parent / ".env"):
+    if Path(_f).is_file():
+        load_dotenv(_f, override=False)
+
+# HTTPS through the operating system's certificate store (Windows / macOS keychain), so a corporate
+# proxy's root certificate is trusted. Always on when truststore is installed; --certifi turns it off.
+# Must happen before requests is imported: some requests versions build their SSL context on import.
+CERTS = "Python's certifi bundle"
+if "--certifi" not in sys.argv:
+    try:
+        import truststore
+        truststore.inject_into_ssl()
+        CERTS = "the operating system's certificate store"
+    except ImportError:
+        pass
+
+import requests  # noqa: E402
 
 OPEN_BASE = "https://fhir-open.cerner.com/r4/ec2458f2-1e24-41c8-b71b-0e701af7583d"
 DEFAULT_SCOPES = ("system/Patient.read system/Encounter.read system/Account.read "
@@ -159,22 +190,15 @@ def main():
     ap.add_argument("--open", action="store_true", help="use the public Cerner sandbox, no login")
     ap.add_argument("--env", default=".env")
     ap.add_argument("--scopes", help="space-separated scopes to request (overrides SCOPES in .env)")
-    ap.add_argument("--system-certs", action="store_true",
-                    help="trust the Windows/macOS certificate store (corporate HTTPS inspection: "
-                         "CERTIFICATE_VERIFY_FAILED); same as USE_SYSTEM_CERTS=true in .env")
+    ap.add_argument("--certifi", action="store_true",
+                    help="check HTTPS against Python's certifi bundle instead of the Windows/macOS certificate store")
     ap.add_argument("--check-scopes", action="store_true",
                     help="only get a token and report which scopes the facility enabled, then stop")
     a = ap.parse_args()
     if not a.check_scopes and not a.patient and not (a.name and a.dob):
         ap.error("give --patient, or --name and --dob (or use --check-scopes)")
 
-    load_dotenv(a.env, override=True)
-    if a.system_certs or os.getenv("USE_SYSTEM_CERTS", "").strip().lower() in ("1", "true", "yes"):
-        try:
-            import truststore
-        except ImportError:
-            sys.exit("USE_SYSTEM_CERTS needs truststore: pip install truststore")
-        truststore.inject_into_ssl()  # before the first HTTPS call
+    print(f"HTTPS certificates checked against {CERTS}")
 
     # 1. connect
     if a.open:
@@ -303,4 +327,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except requests.exceptions.SSLError as e:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(e):
+            raise
+        sys.exit(f"\nCERTIFICATE_VERIFY_FAILED, checking against {CERTS}.\n"
+                 + ("  Install truststore so the Windows certificate store is used: pip install -r requirements.txt\n"
+                    if "certifi" in CERTS else
+                    "  The network's root certificate is not in the Windows certificate store either.\n"
+                    "  Ask IT to install it, or get it as a .pem file and set REQUESTS_CA_BUNDLE=<path to .pem>.\n"))

@@ -23,9 +23,11 @@ what Copper Queen has switched on (e.g. Encounter yes, ChargeItem no).
 
 ## CERTIFICATE_VERIFY_FAILED
 
-On a corporate network that inspects HTTPS, set `USE_SYSTEM_CERTS=true` in `.env` (or pass `--system-certs`)
-and `pip install -r requirements.txt` again (adds truststore). Certificates are still checked, against
-the Windows certificate store instead of Python's own list.
+HTTPS is checked against the Windows certificate store whenever `truststore` is installed
+(`pip install -r requirements.txt`), whatever `USE_SYSTEM_CERTS` says; `--certifi` turns it off. The first line
+of output says which store is used. Settings come from `--env`
+or `.env` in the current folder, then `cerner-billing/.env`, then the repo's `.env`. If it still fails, the
+network's root certificate is not in the Windows store: ask IT for it as a `.pem` and set `REQUESTS_CA_BUNDLE`.
 
 ## Reading the output
 
