@@ -96,8 +96,8 @@ The results go into `inventory.csv` in the packet zip, one row per file. The pac
 
 - **Docker:** `docker compose up -d --build` starts it next to the app and connects the two.
 - **Without Docker:** install Tesseract (macOS `brew install tesseract`, Linux `apt install tesseract-ocr`,
-  Windows the UB Mannheim installer, added to PATH). Then, in a second terminal: `.venv/bin/python -m document_intelligence_api`
-  (Windows `.venv\Scripts\python -m document_intelligence_api`). Set `DOCINTEL_URL=http://127.0.0.1:8001` in `.env`
+  Windows the UB Mannheim installer, added to PATH). Then, in a second terminal: `.venv/bin/python doc-intel`
+  (Windows `.venv\Scripts\python doc-intel`). Set `DOCINTEL_URL=http://127.0.0.1:8001` in `.env`
   and restart the app.
 
 Settings are under "Document Intelligence API" in `.env.example`. To call it directly:

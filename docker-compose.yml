@@ -34,7 +34,7 @@ services:
   # Reads downloaded files with Tesseract (or Azure AI Document Intelligence: DOCINTEL_ENGINE=azure).
   # Only the app reaches it; it has no port on the VM.
   document-intelligence:
-    build: {context: ., dockerfile: document_intelligence_api/Dockerfile}
+    build: {context: ., dockerfile: doc-intel/Dockerfile}
     image: document-intelligence-api:latest
     container_name: document-intelligence-api
     volumes:

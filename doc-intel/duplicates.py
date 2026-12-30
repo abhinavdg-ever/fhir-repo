@@ -16,7 +16,7 @@ import os
 from collections import Counter
 from dataclasses import dataclass, field
 
-from document_intelligence_api.patient import words
+from patient import words
 
 SHINGLE = 3
 MIN_PAGE_WORDS = 10  # pages with fewer words (blank, scanned without text) are not compared

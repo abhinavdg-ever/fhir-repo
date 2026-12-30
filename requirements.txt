@@ -5,7 +5,7 @@ httpx==0.27.*
 python-dotenv==1.*
 phileas-redact==1.*      # redacts PII/PHI from the service note before it goes to the LLM
 truststore==0.10.*
-# Document Intelligence API (python -m document_intelligence_api); also needs the tesseract program
+# Document Intelligence API (python doc-intel); also needs the tesseract program
 python-multipart==0.0.*
 pypdfium2==4.*
 pillow==11.*        # only used when USE_SYSTEM_CERTS=true (corporate HTTPS inspection)

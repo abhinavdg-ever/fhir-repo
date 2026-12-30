@@ -12,7 +12,7 @@
        Duplicate Of / Partial Duplicate Of an earlier file, and for each page the earlier page it repeats.
        Text is never returned or logged.
 
-Auth: set DOCINTEL_API_KEY and send it as X-API-Key. Run:  python -m document_intelligence_api
+Auth: set DOCINTEL_API_KEY and send it as X-API-Key. Run from the repo root:  python doc-intel
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile  # noqa: E402
 
-from document_intelligence_api import duplicates, extract, patient  # noqa: E402
+import duplicates, extract, patient  # noqa: E402  (modules next to this file)
 
 app = FastAPI(title="Document Intelligence API")
 MAX_FILE_MB = float(os.getenv("DOCINTEL_MAX_FILE_MB") or 50)

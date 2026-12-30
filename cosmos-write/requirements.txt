@@ -1,0 +1,4 @@
+azure-cosmos>=4.7
+azure-identity>=1.17     # az login or managed identity (not needed with COSMOS_KEY)
+python-dotenv>=1.0
+truststore>=0.10         # corporate HTTPS inspection: use the Windows certificate store

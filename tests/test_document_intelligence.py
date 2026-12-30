@@ -10,11 +10,13 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "doc-intel"))  # its modules import each other by name
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from document_intelligence_api import duplicates, patient  # noqa: E402
-from document_intelligence_api.app import app  # noqa: E402
+import duplicates  # noqa: E402
+import patient  # noqa: E402
+from app import app  # noqa: E402
 
 api = TestClient(app)
 
@@ -230,7 +232,7 @@ def test_packet_without_the_api_still_has_an_inventory(monkeypatch):
 def test_azure_engine_reads_pages_from_document_intelligence(monkeypatch):
     import httpx
 
-    from document_intelligence_api import extract
+    import extract
 
     monkeypatch.setenv("DOCINTEL_AZURE_ENDPOINT", "https://docintel.test/")
     monkeypatch.setenv("DOCINTEL_AZURE_KEY", "test-key")
