@@ -1,4 +1,4 @@
 azure-cosmos>=4.7
-azure-identity>=1.17     # az login or managed identity (not needed with COSMOS_KEY)
+azure-identity>=1.17     # Entra ID sign-in (az login, browser, managed identity)
 python-dotenv>=1.0
 truststore>=0.10         # corporate HTTPS inspection: use the Windows certificate store

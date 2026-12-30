@@ -9,17 +9,25 @@ Give the documents as JSON objects: one or more, separated by commas, new lines 
     python write_requests.py --file requests.json
     type requests.json | python write_requests.py -          (macOS/Linux: cat requests.json | ...)
     python write_requests.py --dry-run --file requests.json  (checks and lists the ids; writes nothing)
+    python write_requests.py --whoami                        (the principal Cosmos sees: give its id to the admin)
+    python write_requests.py --check                         (can you read the container?)
+
+Sign-in, as temp-cosmos/cosmos.py in the imaging pipeline. COSMOS_AUTH:
+    entra (default)    Entra ID as your `az login` user (run `az login` first); the machine's managed identity is
+                       left out, so a VM whose identity can only read does not get in the way
+    browser            Entra ID through a browser sign-in
+    managed_identity   the VM's identity; COSMOS_CLIENT_ID names a user-assigned one
+    key                the account key in COSMOS_KEY
+Writing needs the data-plane role "Cosmos DB Built-in Data Contributor" for the principal --whoami prints.
 
 Settings (.env in this folder, then the repo's .env; the environment wins):
     COSMOS_ENDPOINT        https://<account>.documents.azure.com:443/
     COSMOS_DATABASE        default RemoteDownload
     COSMOS_CONTAINER       default DocumentRequests
-    COSMOS_KEY             account key; empty = Azure AD (az login, or the managed identity below)
-    COSMOS_IS_LOCAL        true (default): az login; false: the managed identity
-    COSMOS_MANAGED_IDENTITY_CLIENT_ID
-The INCLUSION_API_COSMOS_* names from model-router work too.
+    COSMOS_AUTH, COSMOS_KEY, COSMOS_CLIENT_ID   see above
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -44,10 +52,11 @@ except ImportError:
 PARTITION_KEY = "requestId"
 BAD_ID = re.compile(r"[/\\?#]")  # not allowed in a Cosmos id
 RETRY_STATUS = {408, 429, 449, 503}
+SCOPE = "https://cosmos.azure.com/.default"
 
 
 def setting(name, default=""):
-    return (os.getenv("COSMOS_" + name) or os.getenv("INCLUSION_API_COSMOS_" + name) or default).strip()
+    return (os.getenv("COSMOS_" + name) or default).strip()
 
 
 def parse(text):
@@ -92,36 +101,64 @@ def prepare(docs):
     return docs, problems
 
 
+def credential():
+    auth = setting("AUTH", "entra").lower()
+    if auth == "key":
+        key = setting("KEY")
+        if not key:
+            sys.exit("COSMOS_AUTH=key needs COSMOS_KEY")
+        print("sign-in: account key")
+        return key
+    if auth in ("managed_identity", "mi", "msi"):
+        from azure.identity import ManagedIdentityCredential
+
+        cid = setting("CLIENT_ID") or os.getenv("AZURE_CLIENT_ID", "").strip()
+        print(f"sign-in: managed identity ({'user-assigned' if cid else 'system-assigned'})")
+        return ManagedIdentityCredential(client_id=cid) if cid else ManagedIdentityCredential()
+    if auth in ("browser", "interactive", "entra_interactive"):
+        from azure.identity import InteractiveBrowserCredential
+
+        print("sign-in: browser")
+        return InteractiveBrowserCredential()
+    from azure.identity import DefaultAzureCredential
+
+    print("sign-in: Entra ID, your az login user (managed identity left out)")
+    return DefaultAzureCredential(exclude_managed_identity_credential=True,
+                                  exclude_interactive_browser_credential=True)
+
+
 def connect():
+    from azure.cosmos import CosmosClient
+
     endpoint = setting("ENDPOINT")
     if not endpoint:
         sys.exit("COSMOS_ENDPOINT is not set (in .env or the environment)")
     database, container = setting("DATABASE", "RemoteDownload"), setting("CONTAINER", "DocumentRequests")
-    key = setting("KEY")
-    is_local = setting("IS_LOCAL", "true").lower() not in ("false", "0", "no")
-    mi = setting("MANAGED_IDENTITY_CLIENT_ID") or os.getenv("MANAGED_IDENTITY_CLIENT_ID", "").strip()
-    if not key:
-        try:
-            from native_python.cosmos_connection import create_client, get_container
-        except ImportError:
-            pass
-        else:
-            client = create_client(endpoint, is_local=is_local, managed_identity_client_id=mi or None)
-            return get_container(client, database, container), f"{database}/{container}"
-    from azure.cosmos import CosmosClient
-
-    if key:
-        credential = key
-    elif is_local:
-        from azure.identity import DefaultAzureCredential
-        credential = DefaultAzureCredential(exclude_managed_identity_credential=True)
-    else:
-        if not mi:
-            sys.exit("COSMOS_IS_LOCAL=false needs COSMOS_MANAGED_IDENTITY_CLIENT_ID")
-        from azure.identity import ManagedIdentityCredential
-        credential = ManagedIdentityCredential(client_id=mi)
-    client = CosmosClient(endpoint, credential=credential, connection_mode="Gateway", connection_timeout=30)
+    # throttled (429) requests: the SDK waits and retries up to 100 times / 300 s, as temp-cosmos does
+    client = CosmosClient(endpoint, credential=credential(), connection_timeout=30,
+                          retry_throttle_total=100, retry_throttle_backoff_max=300)
     return client.get_database_client(database).get_container_client(container), f"{database}/{container}"
+
+
+def whoami():
+    cred = credential()
+    if isinstance(cred, str):
+        print("account key: no principal")
+        return
+    part = cred.get_token(SCOPE).token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    print(f"principal id (oid): {claims.get('oid')}")
+    print(f"name: {claims.get('upn') or claims.get('unique_name') or claims.get('app_displayname') or '-'}")
+    print(f"tenant: {claims.get('tid')}")
+
+
+def check():
+    container, where = connect()
+    props = container.read()
+    paths = props.get("partitionKey", {}).get("paths", [])
+    print(f"{where}: readable, partition key {', '.join(paths) or '?'}")
+    if paths and paths != ["/" + PARTITION_KEY]:
+        sys.exit(f"the container's partition key is {paths}, not /{PARTITION_KEY}: documents would not land as expected")
 
 
 def upsert(container, doc, sleep=time.sleep, attempts=5):
@@ -153,7 +190,14 @@ def main():
     ap.add_argument("json", nargs="?", help="the JSON objects, or - to read them from stdin")
     ap.add_argument("--file", help="read the JSON objects from this file")
     ap.add_argument("--dry-run", action="store_true", help="check the documents and list their ids; write nothing")
+    ap.add_argument("--whoami", action="store_true", help="print the principal Cosmos sees, then stop")
+    ap.add_argument("--check", action="store_true", help="read the container and its partition key, then stop")
     a = ap.parse_args()
+
+    if a.whoami:
+        return whoami()
+    if a.check:
+        return check()
 
     if a.file:
         text = Path(a.file).read_text(encoding="utf-8-sig")
